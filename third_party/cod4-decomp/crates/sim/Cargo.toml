@@ -1,0 +1,19 @@
+[package]
+name = "sim"
+description = "Shared simulation: collision traces, player movement, weapons."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tracing = "0.1.44"
+logging = { path = "../logging" }
+assets = { path = "../assets" }
+
+[features]
+# Hand-built clipmaps (`cm::test_support`) for other crates' tests.
+test-support = []
+
+[lints]
+workspace = true

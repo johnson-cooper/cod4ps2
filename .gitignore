@@ -1,0 +1,16 @@
+# generated / proprietary — never commit
+/build/
+/references/
+/data/
+*.pak
+*.ff
+*.iwd
+*.iwi
+*.elf
+*.iso
+*.bin
+/cod4_install/
+# local logs, dumps and screenshots
+*.log
+/strings.txt
+/docs/shots/

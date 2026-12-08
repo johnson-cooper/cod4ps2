@@ -1,0 +1,17 @@
+[package]
+name = "cod4ps2-convert"
+description = "CoD4PS2 asset converter: original CoD4 1.7 install -> PS2 packs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+assets = { path = "../../third_party/cod4-decomp/crates/assets" }
+sim = { path = "../../third_party/cod4-decomp/crates/sim" }
+
+[dev-dependencies]
+sim = { path = "../../third_party/cod4-decomp/crates/sim", features = ["test-support"] }
+
+[lints]
+workspace = true

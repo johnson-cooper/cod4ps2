@@ -1,0 +1,191 @@
+; CoD4PS2 - VU1 world triangle program (v1).
+;
+; One run processes a chunk of T triangles (T in ITOPS, <= 24) that the EE unpacked into the TOPS buffer:
+;   B+  0 .. 71   positions   (x,y,z as integers 0..65535, one quadword per vertex)
+;   B+ 72 .. 143  uv          (s16 u,v in x,y)
+;   B+144 .. 215  colour      (r,g,b,a as integers; already the RGBAQ register format)
+;   B+216         GIF tag (written here, XGKICK address)
+;   B+217 ..      output: per vertex ST, RGBAQ, XYZ2 (PACKED), 9 quadwords per surviving triangle
+; Per-batch constants live at 900..909 (see below); the EE refreshes them (after a FLUSH) whenever the batch changes.
+; Per triangle: transform with the batch matrix, project (DIV), drop if any vertex is nearer than the near limit or outside the
+; guard band, drop back-facing / zero-area triangles, build the packet. Surviving vertices are counted into the GIF tag's NLOOP.
+;
+; Constants:
+;   900..903  matrix columns M0..M3: clip = M0*px + M1*py + M2*pz + M3 = (16*fx*cam.x, -16*fy*cam.y, ZB, cam.z)
+;   904       uv scale (su, sv, 0, 0)
+;   905       GIF tag template (word 0 is replaced by the vertex count | EOP)
+;   906       output offsets (GS offset x + 16*cx, GS offset y + 16*cy, ZA, 0): out = clip*Q + this, Q = 1/cam.z
+;   907       guard scale (1/(16*guard_x), 1/(16*guard_y), 1, 1)
+;   908       (-fade_b, fade_a, 2*near, 0): near-limit test is |2*near - w| <= w  <=>  w >= near.
+;             Each vertex's alpha is scaled by clamp(fade_a - fade_b * w, 0, 1), so that surfaces fade out with distance.
+;   909       x = MAC-flag mask of the triangle's screen-space cross product to reject (z sign | z zero)
+;
+; Registers: vi02 buffer base, vi03 triangles left, vi04/05/06 pos/uv/col read pointers, vi07 output pointer,
+;            vi08 output vertex count, vi09 tag address, vi10 reject mask, vi11 scratch.
+; SPDX-License-Identifier: GPL-3.0-only
+.vu
+.align 4
+.global vu1_world_start
+vu1_world_start:
+    nop                         xtop vi02
+    nop                         xitop vi03
+    nop                         lq.xyzw vf01, 900(vi00)
+    nop                         lq.xyzw vf02, 901(vi00)
+    nop                         lq.xyzw vf03, 902(vi00)
+    nop                         lq.xyzw vf04, 903(vi00)
+    nop                         lq.xyzw vf05, 904(vi00)
+    nop                         lq.xyzw vf06, 905(vi00)
+    nop                         lq.xyzw vf07, 906(vi00)
+    nop                         lq.xyzw vf08, 907(vi00)
+    nop                         lq.xyzw vf09, 908(vi00)
+    nop                         ilw.x vi10, 909(vi00)
+    nop                         iaddiu vi04, vi02, 0
+    nop                         iaddiu vi05, vi02, 72
+    nop                         iaddiu vi06, vi02, 144
+    nop                         iaddiu vi09, vi02, 216
+    nop                         iaddiu vi07, vi02, 217
+    nop                         iaddiu vi08, vi00, 0
+    nop                         nop
+tri_loop:
+    nop                         lq.xyzw vf12, 0(vi04)
+    nop                         lq.xyzw vf13, 1(vi04)
+    nop                         lq.xyzw vf14, 2(vi04)
+    nop                         nop
+    itof0.xyzw vf12, vf12       nop
+    itof0.xyzw vf13, vf13       nop
+    itof0.xyzw vf14, vf14       nop
+    ; ---- transform the three vertices: clip = vf21, vf22, vf23
+    mulax.xyzw ACC, vf01, vf12x nop
+    madday.xyzw ACC, vf02, vf12y nop
+    maddaz.xyzw ACC, vf03, vf12z nop
+    maddw.xyzw vf21, vf04, vf00w nop
+    mulax.xyzw ACC, vf01, vf13x nop
+    madday.xyzw ACC, vf02, vf13y nop
+    maddaz.xyzw ACC, vf03, vf13z nop
+    maddw.xyzw vf22, vf04, vf00w nop
+    mulax.xyzw ACC, vf01, vf14x nop
+    madday.xyzw ACC, vf02, vf14y nop
+    maddaz.xyzw ACC, vf03, vf14z nop
+    maddw.xyzw vf23, vf04, vf00w nop
+    ; ---- guard / near test vectors: (x*gx, y*gy, 2*near - w, w); clip flag = any |component| > |w|
+    mul.xyw vf25, vf21, vf08    nop
+    subw.z vf25, vf09, vf21     nop
+    clipw.xyz vf25, vf25        nop
+    mul.xyw vf26, vf22, vf08    nop
+    subw.z vf26, vf09, vf22     nop
+    clipw.xyz vf26, vf26        nop
+    mul.xyw vf27, vf23, vf08    nop
+    subw.z vf27, vf09, vf23     nop
+    clipw.xyz vf27, vf27        nop
+    ; ---- projection: o = clip * (1/w) in xyz, Q (= 1/w) kept in w
+    nop                         div Q, vf00w, vf21w
+    nop                         waitq
+    mulq.xyz vf24, vf21, Q      nop
+    mulq.w vf24, vf00, Q        nop
+    nop                         div Q, vf00w, vf22w
+    nop                         waitq
+    mulq.xyz vf28, vf22, Q      nop
+    mulq.w vf28, vf00, Q        nop
+    nop                         div Q, vf00w, vf23w
+    nop                         waitq
+    mulq.xyz vf29, vf23, Q      nop
+    mulq.w vf29, vf00, Q        nop
+    nop                         fcand vi01, 0x3ffff
+    nop                         nop
+    nop                         ibne vi01, vi00, skip
+    nop                         nop
+    ; ---- back-face / zero-area: z of (o1 - o0) x (o2 - o0), positive = front-facing
+    sub.xyz vf30, vf28, vf24    nop
+    sub.xyz vf31, vf29, vf24    nop
+    opmula.xyz ACC, vf30, vf31  nop
+    opmsub.xyz vf30, vf31, vf30 nop
+    nop                         nop
+    nop                         nop
+    nop                         nop
+    nop                         fmand vi01, vi10
+    nop                         nop
+    nop                         ibne vi01, vi00, skip
+    nop                         nop
+    ; ---- survivor: finish xyz (offset, to int), st (scale, * Q), colour copy
+    add.xyz vf24, vf24, vf07    nop
+    add.xyz vf28, vf28, vf07    nop
+    add.xyz vf29, vf29, vf07    nop
+    ftoi0.xyz vf24, vf24        nop
+    ftoi0.xyz vf28, vf28        nop
+    ftoi0.xyz vf29, vf29        nop
+    nop                         lq.xyzw vf15, 0(vi05)
+    nop                         lq.xyzw vf16, 1(vi05)
+    nop                         lq.xyzw vf17, 2(vi05)
+    nop                         lq.xyzw vf18, 0(vi06)
+    nop                         lq.xyzw vf19, 1(vi06)
+    nop                         lq.xyzw vf20, 2(vi06)
+    nop                         nop
+    ; ---- distance fade of the vertex alpha: f = clamp(fade_a - fade_b * cam.z, 0, 1)
+    mulw.x vf10, vf09, vf21     nop
+    mulw.x vf11, vf09, vf22     nop
+    mulw.x vf30, vf09, vf23     nop
+    addy.x vf10, vf10, vf09     nop
+    addy.x vf11, vf11, vf09     nop
+    addy.x vf30, vf30, vf09     nop
+    maxx.x vf10, vf10, vf00     nop
+    maxx.x vf11, vf11, vf00     nop
+    maxx.x vf30, vf30, vf00     nop
+    miniw.x vf10, vf10, vf00    nop
+    miniw.x vf11, vf11, vf00    nop
+    miniw.x vf30, vf30, vf00    nop
+    itof0.w vf18, vf18          nop
+    itof0.w vf19, vf19          nop
+    itof0.w vf20, vf20          nop
+    mulx.w vf18, vf18, vf10     nop
+    mulx.w vf19, vf19, vf11     nop
+    mulx.w vf20, vf20, vf30     nop
+    ftoi0.w vf18, vf18          nop
+    ftoi0.w vf19, vf19          nop
+    ftoi0.w vf20, vf20          nop
+    itof0.xy vf15, vf15         nop
+    itof0.xy vf16, vf16         nop
+    itof0.xy vf17, vf17         nop
+    mul.xy vf15, vf15, vf05     nop
+    mul.xy vf16, vf16, vf05     nop
+    mul.xy vf17, vf17, vf05     nop
+    ; st = uv * Q (Q is in the w of vf24/28/29), st.z = Q
+    mulw.xy vf15, vf15, vf24    nop
+    mulw.xy vf16, vf16, vf28    nop
+    mulw.xy vf17, vf17, vf29    nop
+    addw.z vf15, vf00, vf24     nop
+    addw.z vf16, vf00, vf28     nop
+    addw.z vf17, vf00, vf29     nop
+    ; xyz2 qwords: w must be 0 (bit 15 of w is the ADC flag); clear it
+    sub.w vf24, vf24, vf24      nop
+    sub.w vf28, vf28, vf28      nop
+    sub.w vf29, vf29, vf29      nop
+    nop                         sq.xyzw vf15, 0(vi07)
+    nop                         sq.xyzw vf18, 1(vi07)
+    nop                         sq.xyzw vf24, 2(vi07)
+    nop                         sq.xyzw vf16, 3(vi07)
+    nop                         sq.xyzw vf19, 4(vi07)
+    nop                         sq.xyzw vf28, 5(vi07)
+    nop                         sq.xyzw vf17, 6(vi07)
+    nop                         sq.xyzw vf20, 7(vi07)
+    nop                         sq.xyzw vf29, 8(vi07)
+    nop                         iaddiu vi07, vi07, 9
+    nop                         iaddiu vi08, vi08, 3
+skip:
+    nop                         iaddiu vi04, vi04, 3
+    nop                         iaddiu vi05, vi05, 3
+    nop                         iaddiu vi06, vi06, 3
+    nop                         isubiu vi03, vi03, 1
+    nop                         nop
+    nop                         ibne vi03, vi00, tri_loop
+    nop                         nop
+    ; ---- finish: tag (vertex count | EOP) and kick, also when nothing survived (NLOOP 0): XGKICK waits for the
+    ; previous one, which keeps the run after next from writing into a buffer the GIF is still reading.
+    nop                         sq.xyzw vf06, 0(vi09)
+    nop                         iaddiu vi11, vi08, 0x7fff
+    nop                         iaddiu vi11, vi11, 1
+    nop                         isw.x vi11, 0(vi09)
+    nop                         nop
+    nop                         xgkick vi09
+    nop                         nop
+    nop[e]                      nop
+    nop                         nop

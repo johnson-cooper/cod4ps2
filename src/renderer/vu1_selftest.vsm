@@ -1,0 +1,11 @@
+; VU1 stage-1 self-test: kicks the GIF packet the EE unpacked at VU memory address 0.
+; Assemble: python scripts/build_vu1.py src/renderer/vu1_selftest.vsm src/renderer/vu1_selftest_code.h vu1_selftest_code
+; SPDX-License-Identifier: GPL-3.0-only
+.vu
+.align 4
+.global vu1_selftest_start
+vu1_selftest_start:
+    nop                 nop
+    nop                 xgkick vi00
+    nop[e]              nop
+    nop                 nop
