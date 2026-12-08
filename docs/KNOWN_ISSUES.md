@@ -458,3 +458,11 @@ The CONTROLS menu now holds the settings (sensitivity per axis and while aiming,
 - The emulator could not judge stick feel, dead zones on a worn pad or vibration, and sprint toggle, southpaw and the button layouts were not tried in a match there.
 - Vibration covers your own shots, hits taken and the knife; not nearby explosions.
 - No aim assist.
+
+## Reflex sight dot (2026-12-08)
+
+- Fixed in the converter: aiming through a red dot sight showed a dark grainy square. The dot material has a second texture that belongs to the original's sight shader; the converter painted it over the dot as if it were a camouflage, and the result was drawn as an opaque rectangle. The dot is now coloured red and added to the scene. Needs the `vm` folder converted again. The 16 reflex-sight view models are the only ones that change. Checked from the converted textures only: not yet seen on screen.
+
+## HUD (2026-12-08)
+
+- The compass strip and the picture of the held weapon are no longer drawn, at the maintainer's request. The weapon's name, rounds and grenade icons stay, as do the weapon icons in the kill feed. Built only: not yet seen on screen.

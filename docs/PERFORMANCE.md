@@ -35,3 +35,7 @@ Strike camera tour, no server: 24.8-30 FPS before, 30 FPS in every window after;
 - The mip bias logarithm is taken once per view; decals are ordered by counting passes instead of qsort.
 
 The log line `world: ... ms (cull, chain, clip xform, clip tri, props)` (every 300 frames) gives the split.
+
+## 2026-12-08: bilinear instead of trilinear mip filtering (tried, not adopted)
+
+A test ELF sampled one mip level instead of blending two on the VU1 world path. The maintainer reported that it seemed to run worse on a PS2 Slim; no frame times were recorded and the cause is not known. Trilinear filtering stays.

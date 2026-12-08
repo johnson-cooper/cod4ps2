@@ -149,27 +149,6 @@ static void top_bar(GSGLOBAL *gs, const HudState *h)
     }
 }
 
-/* A strip of the compass points around the way we face (cod yaw 0 is east, 90 north). */
-static void compass(GSGLOBAL *gs, const Session *s)
-{
-    static const char *const point[8] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
-    const int cx = (int)gs->Width / 2, y = 46;
-    float heading = 90.0f - s->viewangles[1];
-    while (heading < 0.0f) heading += 360.0f;
-    while (heading >= 360.0f) heading -= 360.0f;
-    for (int a = 0; a < 360; a += 15) {
-        float d = (float)a - heading;
-        if (d > 180.0f) d -= 360.0f;
-        if (d < -180.0f) d += 360.0f;
-        if (d < -62.0f || d > 62.0f) continue;
-        const int x = cx + (int)(d * 2.0f);
-        const int alpha = 0x80 - (int)((d < 0.0f ? -d : d) * 1.6f);
-        if (a % 45 == 0) centre_text(gs, ART_NORMAL, x, y, RGBA(0x70, 0x70, 0x70, alpha), point[a / 45]);
-        else art_rect(gs, (float)x, (float)(y + 5), (float)(x + 1), (float)(y + 13), RGBA(0xC0, 0xC0, 0xC0, alpha));
-    }
-    art_rect(gs, (float)cx, (float)(y + 18), (float)(cx + 1), (float)(y + 21), RGBA(0xE0, 0xC0, 0x40, 0x80));
-}
-
 /* Red closing in from the edges as health goes, in place of a health bar. */
 static void hurt(GSGLOBAL *gs, int health, uint32_t now)
 {
@@ -197,19 +176,17 @@ static void crosshair(GSGLOBAL *gs)
     art_rect(gs, cx - 1.0f, cy + 3.0f, cx + 1.0f, cy + 7.0f, c);
 }
 
-/* Bottom right: the weapon, its rounds and the grenades. */
+/* Bottom right: the weapon's name, its rounds and the grenades. */
 static void arms(GSGLOBAL *gs, const HudState *h)
 {
     const int right = (int)gs->Width - SAFE, bottom = (int)gs->Height - SAFE;
     char t[40];
     art_rect(gs, (float)(right - 210), (float)(bottom - 30), (float)right, (float)bottom, PANEL);
     if (h->weapon) {
-        char name[40], ref[24], sprite[32];
+        char name[40], ref[24];
         hud_weapon_name(h->weapon, name, sizeof name);
         base_of(name, ref, sizeof ref);
         const ProgItem *item = prog_item_by_ref(ref, strlen(ref));
-        if (weapon_sprite(h->weapon, sprite, sizeof sprite))
-            art_sprite(gs, sprite, (float)(right - 100), (float)(bottom - 86), 96.0f, 48.0f, WHITE);
         if (item) right_text(gs, ART_NORMAL, right - 4, bottom - 48, WHITE, item->name);
     }
     if (h->clip >= 0) {
@@ -308,7 +285,6 @@ void hud_draw(GSGLOBAL *gs, const HudState *h)
     hurt(gs, (int)h->s->health, h->now);
     crosshair(gs);
     top_bar(gs, h);
-    compass(gs, h->s);
     arms(gs, h);
     stance(gs, h);
     perks(gs, h);

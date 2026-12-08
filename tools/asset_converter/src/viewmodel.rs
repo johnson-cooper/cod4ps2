@@ -389,6 +389,8 @@ struct Part {
     finishes: [Option<String>; 2],
     /// 0 opaque, 1 alpha blended (lens glass, reticles), 2 additive (sight glow).
     blend: u32,
+    /// The red dot: its image is recoloured.
+    glow: bool,
     sort_key: u8,
     tris: Vec<[u16; 3]>,
 }
@@ -438,6 +440,19 @@ fn paint(d: &mut crate::render::Decoded, camo: &crate::render::Decoded, scale: [
                 d.rgba[at + k] = (i32::from(d.rgba[at + k]) + i32::from(camo.rgba[from + k]) - 128).clamp(0, 255) as u8;
             }
         }
+    }
+}
+
+/// Material name ending of the red dot inside the reflex sight.
+const REFLEX_DOT: &str = "weapon_reflex_red_dot";
+
+/// Colours a grey glow red, keeping its brightness in the red channel.
+fn redden(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
+        let l = u16::from(p[0].max(p[1]).max(p[2]));
+        p[0] = l as u8;
+        p[1] = (l / 10) as u8;
+        p[2] = (l / 14) as u8;
     }
 }
 
@@ -573,7 +588,11 @@ fn build(lib: &Library, vfs: &assets::vfs::Vfs, w: &WeaponDef, camo: usize, spri
                 verts.extend_from_slice(&[(70.0 + 90.0 * d) as u8, 0, 0, 0]);
             }
             // CoD4 paints a camouflage with a second colour texture ("detailMap", name d?p) repeated detailScale times.
-            let detail = material.and_then(|m| {
+            // The reflex sight's dot is a glow on black that the original's shader colours and lets the scene through.
+            // Its second texture is that shader's noise, not a camouflage: add the glow to the scene instead.
+            let glow = material.and_then(|m| m.name.as_deref()).is_some_and(|n| n.ends_with(REFLEX_DOT));
+            let blend = if glow { 2 } else { blend };
+            let detail = material.filter(|_| !glow).and_then(|m| {
                 let t = m.textures.iter().find(|t| t.semantic == 2 && t.name_start == b'd')?;
                 let assets::zone::gfx::TextureSource::Image(Some(i)) = &t.source else { return None };
                 let scale = m.constants.iter().find(|c| c.name.starts_with(b"detailScale")).map_or([1.0, 1.0], |c| [c.literal[0], c.literal[1]]);
@@ -583,10 +602,10 @@ fn build(lib: &Library, vfs: &assets::vfs::Vfs, w: &WeaponDef, camo: usize, spri
                 let (m, _) = painted[k].as_ref().filter(|_| is_gun)?;
                 m.materials.get(si)?.as_ref()?.name.as_deref().map(str::to_string)
             });
-            let part = match parts.iter_mut().position(|p| p.image == image && p.detail == detail && p.finishes == finishes && p.blend == blend) {
+            let part = match parts.iter_mut().position(|p| p.image == image && p.detail == detail && p.finishes == finishes && p.blend == blend && p.glow == glow) {
                 Some(i) => &mut parts[i],
                 None => {
-                    parts.push(Part { image, detail, finishes, blend, sort_key, tris: Vec::new() });
+                    parts.push(Part { image, detail, finishes, blend, glow, sort_key, tris: Vec::new() });
                     parts.last_mut().unwrap()
                 }
             };
@@ -659,6 +678,9 @@ fn build(lib: &Library, vfs: &assets::vfs::Vfs, w: &WeaponDef, camo: usize, spri
         if let (Some(d), Some((name, scale))) = (tex.as_mut(), p.detail.as_ref()) {
             let camo = load_image(vfs, name.trim_start_matches(',')).ok_or_else(|| format!("no camouflage image {name}"))?;
             paint(d, &camo, *scale);
+        }
+        if let Some(d) = tex.as_mut().filter(|_| p.glow) {
+            redden(&mut d.rgba);
         }
         let (tw, th, off) = match tex {
             Some(d) => {
