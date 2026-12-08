@@ -11,6 +11,7 @@
 
 #include "core/common.h"
 #include "filesystem/fs.h"
+#include "filesystem/loader.h"
 
 #define CLIP_MAX KIB(64)
 #define SHOT_CLIPS 40          /* different fire sounds (the stock weapons have 32) */
@@ -21,6 +22,8 @@ static uint8_t *g_buf[2];             /* staging for the two clips: 0 fire, 1 re
 static audsrv_adpcm_t g_clip[2];
 static int g_loaded[2], g_ok;
 static unsigned g_weapon;
+static LoadJob g_job[2];              /* the held weapon's clips, read in the background into g_buf */
+static unsigned g_reading, g_wanted;  /* whose clips g_job holds; whether the held weapon's are still to come */
 static audsrv_adpcm_t g_boom[2];      /* loaded once, below the weapon clips in sound memory */
 static int g_boom_ok[2];
 static unsigned g_level = 10;         /* the options menu's volume */
@@ -103,24 +106,38 @@ int audio_start(Arena *perm)
 
 void audio_select(unsigned weapon)
 {
-    if (!g_ok || weapon == g_weapon) return;
-    g_weapon = weapon;
-    for (int k = 1; k >= 0; k--)   /* newest first: sound memory is reclaimed from the end */
-        if (g_loaded[k]) { audsrv_free_adpcm(&g_clip[k]); g_loaded[k] = 0; }
-    if (!weapon) return;
-    for (int k = 0; k < 2; k++) {
-        char path[48];
-        snprintf(path, sizeof path, "cod4ps2/snd/w%u_%s.adp", weapon, k ? "reload" : "fire");
-        Arena a = { "clip", g_buf[k], CLIP_MAX + 64, 0, 0, 0 };
-        void *data = NULL;
-        const long n = fs_read_file(path, &a, &data);
-        if (n < 32 || memcmp(data, "APCM", 4) != 0) continue;
-        memset(&g_clip[k], 0, sizeof g_clip[k]);
-        const int rc = audsrv_load_adpcm(&g_clip[k], data, (int)n);
-        g_loaded[k] = rc == 0;
-        if (rc != 0) printf("audio: %s not loaded (%d)\n", path, rc);
+    if (!g_ok) return;
+    if (weapon != g_weapon) {
+        g_weapon = weapon;
+        for (int k = 1; k >= 0; k--)   /* newest first: sound memory is reclaimed from the end */
+            if (g_loaded[k]) { audsrv_free_adpcm(&g_clip[k]); g_loaded[k] = 0; }
+        g_wanted = weapon != 0u;
+        g_job[0].cancel = g_job[1].cancel = 1;
+        g_reading = 0;   /* ask afresh, even if this weapon was being read a moment ago */
     }
-    printf("audio: weapon %u fire %d reload %d\n", weapon, g_loaded[0], g_loaded[1]);
+    if (g_job[0].state == LOAD_BUSY || g_job[1].state == LOAD_BUSY) return;   /* the buffers are still being written */
+    if (!g_wanted) { g_reading = 0; return; }
+    if (g_reading != g_weapon) {   /* ask for them */
+        g_reading = g_weapon;
+        for (int k = 0; k < 2; k++) {
+            char path[48];
+            snprintf(path, sizeof path, "cod4ps2/snd/w%u_%s.adp", g_weapon, k ? "reload" : "fire");
+            loader_read(&g_job[k], path, g_buf[k], CLIP_MAX);
+        }
+        return;
+    }
+    /* both reads are over: into sound memory (here: audsrv is only called from the game loop) */
+    g_wanted = 0;
+    g_reading = 0;
+    for (int k = 0; k < 2; k++) {
+        const long n = g_job[k].size;
+        if (g_job[k].state != LOAD_DONE || n < 32 || memcmp(g_buf[k], "APCM", 4) != 0) continue;
+        memset(&g_clip[k], 0, sizeof g_clip[k]);
+        const int rc = audsrv_load_adpcm(&g_clip[k], g_buf[k], (int)n);
+        g_loaded[k] = rc == 0;
+        if (rc != 0) printf("audio: weapon %u clip %d not loaded (%d)\n", g_weapon, k, rc);
+    }
+    printf("audio: weapon %u fire %d reload %d\n", g_weapon, g_loaded[0], g_loaded[1]);
 }
 
 static void play(int k)

@@ -139,7 +139,7 @@ Not done: lightmaps / baked lighting, normals (static light in the VU1 path deri
 
 ## Not done (2026-12-07)
 
-- CoD4x match, what is left: team modes checked (team scores on the scoreboard), explosions and smoke, translated HUD text, loading mods or servers with `sv_pure 1`, testing with more players and other modes.
+- CoD4x match, what is left: team modes checked (team scores on the scoreboard), grenade-throw and knife animations, translated HUD text, loading mods or servers with `sv_pure 1`, testing with more players and other modes.
 - Any real-hardware run (milestone 8; needs the user).
 - Original art on the remaining menu screens, challenges other than the camouflage ones, prestige, memory card saves, widescreen and quality options.
 - Audio: footsteps, ambience, menu sounds, the original's distant gunfire sounds and occlusion.
@@ -157,3 +157,7 @@ Done: original sprint animation on the view model; server weapon selection is fo
 ## Saved server list, USB and MMCE (2026-12-07)
 
 Done: the browser lists servers joined before instead of the CoD4x master list (checked in PCSX2). USB and MMCE driver loading and on-screen boot errors are written and built, **not tested on any device**.
+
+## End-of-match scoreboard and background weapon loading (2026-12-08)
+
+Done: the scoreboard shows during the intermission; weapon meshes and sounds load on their own thread. Checked in PCSX2, then confirmed on hardware by the maintainer (see KNOWN_ISSUES.md).

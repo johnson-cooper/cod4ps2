@@ -10,10 +10,12 @@
 
 #include "core/common.h"
 #include "filesystem/fs.h"
+#include "filesystem/loader.h"
 #include "platform/gfx.h"
 
 #define VM_SCOPE 0x100u          /* on the first material: aiming looks through a full-screen scope */
 #define VM_FILE_MAX KIB(568)
+#define VM_PATCH_MAX KIB(24)      /* a camouflage patch; the largest is 22 KB */
 #define VM_MAX_GROUPS 16u      /* rigid parts of the sprint */
 #define VM_MAX_VERTS 5600u
 #define VM_MAX_MATS 10u
@@ -29,6 +31,11 @@ typedef struct { float sx, sy; uint32_t out; GSPRIMSTQPOINT g; } VmScreen;   /* 
 enum { OUT_NEAR = 1, OUT_LEFT = 2, OUT_RIGHT = 4, OUT_ABOVE = 8, OUT_BELOW = 16, OUT_WILD = 32 };
 
 static uint8_t *g_file;
+static uint8_t g_patch[VM_PATCH_MAX + 64] __attribute__((aligned(64)));
+static LoadJob g_job;                          /* the mesh, then its camouflage patch, read in the background */
+static unsigned g_stage, g_read_weapon, g_read_camo;   /* 0 nothing being read, 1 the mesh, 2 the patch */
+static long g_plain;                           /* the mesh's length, while its patch is read */
+static int g_wanted;                           /* the asked-for weapon is not in g_file yet */
 static VmPoint *g_pts;
 static VmScreen *g_scr;
 static GSPRIMSTQPOINT *g_list;
@@ -36,7 +43,7 @@ static uint32_t g_vram;
 static GSTEXTURE g_tex[VM_MAX_MATS];
 static unsigned g_weapon, g_camo, g_nv, g_nt, g_nm;
 static unsigned g_end[VM_MAX_MATS];            /* end of each material's corners in g_list */
-static float g_key[6];                         /* fov, aim, kick, lower, reload, sprint the cached list was built for */
+static float g_key[7];                         /* fov, aim, kick, lower, reload, sprint, swing the cached list was built for */
 static const int16_t *g_sprint;                /* sprint motions: samples x groups x 12, or NULL */
 static unsigned g_groups, g_sn[3], g_sms[3];   /* its parts; samples and milliseconds of in, loop and out */
 static int g_sstate;                           /* 0 not sprinting, 1 in or looping, 2 coming out */
@@ -140,20 +147,6 @@ static long apply_camo(const uint8_t *p, long n)
     return (long)total;
 }
 
-static long finish(unsigned weapon, unsigned camo, long plain)
-{
-    char path[48];
-    snprintf(path, sizeof path, "cod4ps2/vm/w%u_c%u.vmc", weapon, camo);
-    Arena *scratch = mem_arena(ARENA_FRAME0);
-    const size_t mark = arena_mark(scratch);
-    void *data = NULL;
-    const long n = fs_read_file(path, scratch, &data);
-    const long with = n > 0 ? apply_camo((const uint8_t *)data, n) : 0;
-    arena_reset_to(scratch, mark);
-    if (!with) printf("viewmodel: no camouflage %u for weapon %u\n", camo, weapon);
-    return with ? with : plain;
-}
-
 static void upload(GSGLOBAL *gs)
 {
     uint32_t at = g_vram;
@@ -181,28 +174,64 @@ static void upload(GSGLOBAL *gs)
     }
 }
 
-void viewmodel_select(GSGLOBAL *gs, unsigned weapon, unsigned camo)
+/* The mesh is in g_file: check it and give its textures to video memory. */
+static void arrived(GSGLOBAL *gs, long n)
 {
-    if (!g_file || (weapon == g_weapon && camo == g_camo)) return;
-    g_weapon = weapon;
-    g_camo = camo;
-    g_nt = 0;
-    g_cached = 0;
-    g_sstate = 0;
-    if (!weapon) return;
-    char path[48];
-    snprintf(path, sizeof path, "cod4ps2/vm/w%u.vmd", weapon);
-    Arena a = { "viewmodel", g_file, VM_FILE_MAX + 64, 0, 0, 0 };
-    void *data = NULL;
-    long n = fs_read_file(path, &a, &data);
-    if (n > 0 && data == (void *)g_file && camo >= 1u && camo <= 6u) n = finish(weapon, camo, n);
-    if (n <= 0 || data != (void *)g_file || !parse(n)) {
-        printf("viewmodel: no mesh for weapon %u (%s)\n", weapon, fs_last_status());
+    g_wanted = 0;
+    if (!parse(n)) {
+        printf("viewmodel: bad mesh for weapon %u\n", g_weapon);
         g_nt = 0;
         return;
     }
     upload(gs);
-    printf("viewmodel: weapon %u camo %u, %u verts, %u tris\n", weapon, camo, g_nv, g_nt);
+    printf("viewmodel: weapon %u camo %u, %u verts, %u tris\n", g_weapon, g_camo, g_nv, g_nt);
+}
+
+void viewmodel_select(GSGLOBAL *gs, unsigned weapon, unsigned camo)
+{
+    if (!g_file) return;
+    if (weapon != g_weapon || camo != g_camo) {   /* nothing is drawn until the new one has arrived */
+        g_weapon = weapon;
+        g_camo = camo;
+        g_nt = 0;
+        g_cached = 0;
+        g_sstate = 0;
+        g_wanted = weapon != 0;
+        g_job.cancel = 1;
+        g_stage = 0;   /* whatever is being read is not used, even if this weapon is asked for again before it ends */
+    }
+    if (g_job.state == LOAD_BUSY) return;   /* its buffer is still being written */
+    char path[48];
+    const unsigned stage = g_stage;
+    g_stage = 0;
+    if (stage && g_wanted && g_read_weapon == g_weapon && g_read_camo == g_camo) {
+        if (stage == 1u) {
+            if (g_job.state != LOAD_DONE) {
+                printf("viewmodel: no mesh for weapon %u\n", g_weapon);
+                g_wanted = 0;
+                return;
+            }
+            g_plain = g_job.size;
+            if (g_camo >= 1u && g_camo <= 6u) {
+                snprintf(path, sizeof path, "cod4ps2/vm/w%u_c%u.vmc", g_weapon, g_camo);
+                g_stage = 2u;
+                loader_read(&g_job, path, g_patch, VM_PATCH_MAX);
+                return;
+            }
+            arrived(gs, g_plain);
+        } else {
+            const long with = g_job.state == LOAD_DONE ? apply_camo(g_patch, g_job.size) : 0;
+            if (!with) printf("viewmodel: no camouflage %u for weapon %u\n", g_camo, g_weapon);
+            arrived(gs, with ? with : g_plain);
+        }
+        return;
+    }
+    if (!g_wanted) return;
+    snprintf(path, sizeof path, "cod4ps2/vm/w%u.vmd", g_weapon);
+    g_read_weapon = g_weapon;
+    g_read_camo = g_camo;
+    g_stage = 1u;
+    loader_read(&g_job, path, g_file, VM_FILE_MAX);
 }
 
 /* Empties the depth buffer (colour untouched) so the weapon is never cut off by a wall the player stands against:
@@ -342,8 +371,11 @@ static void sprint_motions(float at, float out[VM_MAX_GROUPS][12])
 }
 
 /* Transforms the mesh and collects the visible triangles of every material into g_list. */
-static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float lower, float reload, float sprint)
+static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float lower, float reload, float sprint, float swing)
 {
+    /* a knife swing: the weapon is thrown across to the left and tipped over, then comes back (no animation of its own) */
+    const float s = swing > 0.0f && swing < 1.0f ? sinf(swing * 3.14159265f) : 0.0f;
+    const float roll = 0.9f * s, rc = cosf(roll), rs = sinf(roll);
     float motion[VM_MAX_GROUPS][12];
     const int running = g_sprint && sprint >= 0.0f && reload < 0.0f;
     if (running) sprint_motions(sprint, motion);
@@ -385,6 +417,12 @@ static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float low
         p->x = -wy;                    /* the file's y points left */
         p->y = wz + rise - drop;
         p->z = wx - back;
+        if (s > 0.0f) {   /* roll about a point below the eye */
+            const float px = p->x, py = p->y + 8.0f;
+            p->x = rc * px - rs * py - 5.0f * s;
+            p->y = rs * px + rc * py - 8.0f;
+            p->z += 3.0f * s;
+        }
         p->u = v->u; p->v = v->v;
         p->l = (float)v->light;
         if (p->z >= VM_NEAR) project(gs, p, fx, fy, &g_scr[i]);
@@ -417,18 +455,18 @@ static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float low
     }
 }
 
-unsigned viewmodel_draw(GSGLOBAL *gs, float fov, float aim, float kick, float lower, float reload, float sprint)
+unsigned viewmodel_draw(GSGLOBAL *gs, float fov, float aim, float kick, float lower, float reload, float sprint, float swing)
 {
     if (!g_nt) return 0;
     aim = aim < 0.0f ? 0.0f : (aim > 1.0f ? 1.0f : aim);
-    if (scoped(aim) && reload < 0.0f) {
+    if (scoped(aim) && reload < 0.0f && swing < 0.0f) {
         draw_scope(gs);
         return 0;
     }
     /* a weapon at rest looks the same as last frame: reuse its vertices instead of transforming them again */
-    if (!g_cached || g_key[0] != fov || g_key[1] != aim || g_key[2] != kick || g_key[3] != lower || g_key[4] != reload || g_key[5] != sprint) {
-        build_list(gs, fov, aim, kick, lower, reload, sprint);
-        g_key[0] = fov; g_key[1] = aim; g_key[2] = kick; g_key[3] = lower; g_key[4] = reload; g_key[5] = sprint;
+    if (!g_cached || g_key[0] != fov || g_key[1] != aim || g_key[2] != kick || g_key[3] != lower || g_key[4] != reload || g_key[5] != sprint || g_key[6] != swing) {
+        build_list(gs, fov, aim, kick, lower, reload, sprint, swing);
+        g_key[0] = fov; g_key[1] = aim; g_key[2] = kick; g_key[3] = lower; g_key[4] = reload; g_key[5] = sprint; g_key[6] = swing;
         g_cached = 1;
     }
     clear_depth(gs);

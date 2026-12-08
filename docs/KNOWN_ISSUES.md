@@ -313,7 +313,7 @@ Not checked: the muzzle flash and lenses were captured with a temporary test hoo
 - **CoD4x, stage 3 (2026-12-07, desktop and PCSX2): the PS2 client enters the match** (`src/network/x4game.c`). It sends movement and buttons, reads snapshots (own state, other players, objects, HUD numbers) and draws them like a `cod4e-server` match. The server must run with `sv_noauth 1` **and** `sv_pure 0`: a pure server first wants checksums of the PC game's files, which this client does not make up, so it stays "loading" there.
 - It needs `netfields.tbl`, `netfreq.tbl`, `weapons.tbl` and `weapons.nam` in `cod4ps2/` (see TESTING_PCSX2.md).
 - Stock team scripts kick a player whose custom-class stats are empty, so the client answers the server's stats request with the Create a Class setup from `profile.txt`, in the wrapping the server expects (see NETWORK_PROTOCOL.md). It is not a sign-in or identity check. Class changes made during a match are not sent again until the next join.
-- Not translated yet: explosions and smoke. Server HUD text is shown as the words of its reference (the game's string files are not read); the names of the two sides, the mode hints and the server's score popup (the HUD shows the experience gained instead) are left out. The crouch, prone and firing poses of other players are mapped from flags but not verified. After a drop the client does not rejoin by itself.
+- Server HUD text is shown as the words of its reference (the game's string files are not read); the names of the two sides, the mode hints and the server's score popup (the HUD shows the experience gained instead) are left out. The crouch, prone and firing poses of other players are mapped from flags but not verified. After a drop the client does not rejoin by itself.
 - Checked in PCSX2 against one private 21.3 server: team auto-assign, Choose Class, spawning on Shipment with weapon, ammo, health and timer from the server, walking and firing, a second player (a desktop test client) drawn and walking (also confirmed by the user watching), LEAVE GAME (server logs the disconnect), and a change to `mp_crash` with Choose Class again. 59.9 fps in these views. Public servers, more than two players, other modes and long sessions are untested.
 - Of the server's commands, configstring changes and "open menu" are acted on; the others are only acknowledged. Chat is not shown.
 - Message compression needs `cod4ps2/netfreq.tbl` (`cod4ps2-convert netfreq`, from your `iw3mp.exe`). Without it the join stops at the game state and the slot is freed only by the server's timeout.
@@ -427,3 +427,21 @@ The original's in, loop and out animations, 4 + 10 + 4 samples, stored as 10 rig
 - **Resolved** (user's report): the PS2 was not actually connected to the network; not a software fault.
 - **Fixed, confirmed on hardware** (maintainer's report, PS2 Slim): walls, buildings and objects were invisible until close. Photos showed `VU1 STOP` (VIF1_STAT read as `0E001083`: DMAtag mismatch error, VIF stalled mid-data; VU1 and GIF idle) and `VU1 BATCHES 0`, so the EE fallback was drawing only its 2,500 triangles. `vu1_init` now sets `VIF1_ERR.ME0` (ignore DMAtag mismatch), which PCSX2 does not model.
 - Method used for the network fault, for next time: cable the PS2 straight to the router, or run another homebrew network program (e.g. an FTP server) on the same bridge and ping it.
+
+## 2026-12-08: explosions, flash/stun and the knife on CoD4x servers
+
+Reported by the user playing on a real PS2: no explosion, smoke or flash from grenades, none from the grenade launcher, and the knife did nothing visible.
+
+- Cause: the CoD4x decoder took grenades in flight but not the explosion events, nor the player state's shellshock; the knife had no picture and sent no lunge target. Grenades and the knife already worked on the server.
+- Now (desktop client and PCSX2 against a local CoD4x 21.3 server, not hardware): frag, concussion and flash explosions and the smoke grenade's event are decoded; flash, stun and frag shellshocks whiten or drag the view; a frag explosion was seen drawn; a knife swing shows; a knife press with a lunge target killed from 116 units. Grenade launcher and RPG explosions needed a second fix: a round that hits something keeps its missile entity and carries the event there, unlike a thrown grenade. Both were then read from the server (desktop client), and a launcher explosion was seen drawn in PCSX2. A launched round that hits too close does not arm and shows nothing. The smoke cloud and the flash whiteout were not looked at on screen.
+- The knife swing is the held weapon thrown aside with a drawn streak: there is no knife or hand animation and no knife sound. The lunge target is the nearest enemy within 128 units and 30 degrees of the view; it does not check for walls.
+- Thrown grenades still have no hand or grenade model: the gun drops out of view and a marker flies.
+- Afterwards confirmed working on hardware (maintainer's report, PS2 Slim).
+
+## 2026-12-08: end-of-match scoreboard, freeze on weapon switch
+
+Both reported by the user playing on a real PS2. Both fixes were then confirmed on hardware (maintainer's report, PS2 Slim); no timings were measured there.
+
+- No scoreboard at match end: it was drawn only while the player was alive, and the server's intermission state has no health. It is now drawn through the intermission and asks the server for scores every 2 seconds; Select also works while dead. Checked in PCSX2 against a local CoD4x 21.3 server (free-for-all, one player).
+- About a second of freeze when switching weapons or to the grenade launcher: the weapon mesh (up to 577 KB), camouflage patch and two sounds were read from the drive on the game loop. A background thread now reads them in 32 KiB pieces. In PCSX2, with a delay added to each piece to imitate a slow drive, the longest frame across switches was 17-34 ms. Real USB timing was not measured.
+- What remains: the new weapon is not drawn, and its fire and reload sounds are silent, until its files have arrived, which should take about as long as the freeze did. The 4 KB HUD weapon picture is still read on the game loop.

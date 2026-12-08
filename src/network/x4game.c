@@ -431,6 +431,23 @@ int x4_game_baselines(X4Game *g, const uint8_t *data, uint32_t len)
     }
 }
 
+/* An explosion is an event: on an entity that is only that event, on what a thrown grenade becomes when it goes off (a
+ * plain entity), or on the missile itself, where a rocket or a launched grenade that hits something keeps it. */
+#define ET_MISSILE 4u
+#define ET_EVENTS 17u
+#define EV_GRENADE_EXPLODE 45u        /* then rocket (two), flashbang and the weapon's own (two): smoke and stun */
+#define EV_CUSTOM_EXPLODE_NOMARKS 50u
+#define BOOM_NEW_MS 500               /* given to the session for this long, so a late frame still sees it */
+
+/* Whether the entity's newest event is an explosion. */
+static int exploded(const X4Fields *f, const uint32_t *w)
+{
+    const uint32_t type = w[f->at[X4F_E_TYPE]], seq = w[f->at[X4F_E_SEQUENCE]] & 255u;
+    const uint32_t ev = type >= ET_EVENTS ? type - ET_EVENTS
+                      : (type == 0u || type == ET_MISSILE) && seq ? w[f->at[X4F_E_EVENTS] + ((seq - 1u) & 3u)] & 255u : 0u;
+    return ev >= EV_GRENADE_EXPLODE && ev <= EV_CUSTOM_EXPLODE_NOMARKS;
+}
+
 static void keep_entity(Session *s, const X4Fields *f, uint32_t number, const uint32_t *w)
 {
     const uint32_t type = w[f->at[X4F_E_TYPE]];
@@ -447,7 +464,7 @@ static void keep_entity(Session *s, const X4Fields *f, uint32_t number, const ui
         }
         e->yaw = as_float(w[f->at[X4F_E_YAW]]);
         e->eflags = w[f->at[X4F_E_FLAGS]];
-    } else if (type == 4 && s->n_blasts < SESSION_BLASTS) {   /* a grenade or rocket in flight */
+    } else if (type == ET_MISSILE && !exploded(f, w) && s->n_blasts < SESSION_BLASTS) {   /* a grenade or rocket in flight */
         struct SessBlast *b = &s->blasts[s->n_blasts++];
         memset(b, 0, sizeof *b);
         b->num = (uint16_t)number;
@@ -459,6 +476,64 @@ static void keep_entity(Session *s, const X4Fields *f, uint32_t number, const ui
             b->velocity[k] = as_float(w[f->at[X4F_E_VELOCITY] + k]);
         }
     }
+}
+
+void x4_game_blasts_begin(X4Game *g)
+{
+    for (int i = 0; i < X4_BOOMS; i++) {
+        if (!g->boom[i].seen) g->boom[i].used = 0;   /* gone from the last snapshot: its number may be used again */
+        g->boom[i].seen = 0;
+    }
+}
+
+void x4_game_blast(X4Game *g, uint32_t number, const uint32_t *w, int32_t time)
+{
+    const X4Fields *f = g->fields;
+    Session *s = g->session;
+    const uint32_t seq = w[f->at[X4F_E_SEQUENCE]] & 255u;
+    if (!exploded(f, w)) return;
+    const uint32_t key = number | seq << 10;
+    int at = -1;
+    for (int i = 0; i < X4_BOOMS; i++)
+        if (g->boom[i].used && g->boom[i].key == key) { at = i; break; }
+    if (at < 0) {
+        for (int i = 0; i < X4_BOOMS && at < 0; i++)
+            if (!g->boom[i].used) at = i;
+        if (at < 0) return;
+        g->boom[at].used = 1;
+        g->boom[at].key = key;
+        g->boom[at].since = time;
+    }
+    g->boom[at].seen = 1;
+    if (time - g->boom[at].since >= BOOM_NEW_MS || s->n_blasts >= SESSION_BLASTS) return;
+    struct SessBlast *b = &s->blasts[s->n_blasts++];
+    memset(b, 0, sizeof *b);
+    b->num = (uint16_t)number;
+    b->what = 2;
+    b->seq = (uint8_t)seq;
+    b->weapon = (uint16_t)w[f->at[X4F_E_WEAPON]];
+    b->client = (uint16_t)w[f->at[X4F_E_CLIENT]];
+    for (int k = 0; k < 3; k++) b->origin[k] = as_float(w[f->at[X4F_E_ORIGIN] + k]);
+}
+
+/* Where the 1.7 player state keeps its shellshock (byte offsets 1580, 1584, 1588, in words); netfields.tbl does not
+ * name them. */
+#define PS_SHOCK_INDEX 395
+#define PS_SHOCK_TIME 396
+#define PS_SHOCK_DURATION 397
+#define CS_SHELLSHOCKS 1954   /* configstring CS_SHELLSHOCKS + index names the shock */
+
+void x4_game_shock(X4Game *g, const uint32_t *w)
+{
+    Session *s = g->session;
+    const uint32_t index = w[PS_SHOCK_INDEX], at = w[PS_SHOCK_TIME], ms = w[PS_SHOCK_DURATION];
+    if (index == g->shock_index && at == g->shock_time) return;
+    g->shock_index = index;
+    g->shock_time = at;
+    if (!index || index >= X4_SHOCKS || !g->shock_of[index] || !ms || ms > 60000u) return;
+    s->shock_kind = g->shock_of[index];
+    s->shock_ms = (int)ms;
+    s->shock_seq++;
 }
 
 /* A kill is an entity that is only an event: its type is 17 plus the event number. It names the victim and the attacker; the
@@ -800,13 +875,14 @@ static const uint32_t *read_player(X4Msg *m, X4Game *g, int32_t time, const uint
     s->sprint_start_max = (int32_t)w[f->at[X4F_SPRINT_MAX]];
     s->move_speed_scale = as_float(w[f->at[X4F_SPEED_SCALE]]);
     s->perks = w[f->at[X4F_PERKS]];
+    x4_game_shock(g, w);
     return base;
 }
 
 /* ---- the snapshot ---- */
 
 /* One entity of the snapshot: into the session and into its record. */
-static void take_entity(X4Game *g, Keep *k, uint32_t number, const uint32_t *w, uint32_t *total)
+static void take_entity(X4Game *g, Keep *k, uint32_t number, const uint32_t *w, uint32_t *total, int32_t time)
 {
     (*total)++;
     keep_word(k, number);
@@ -814,6 +890,7 @@ static void take_entity(X4Game *g, Keep *k, uint32_t number, const uint32_t *w, 
     keep_entity(g->session, g->fields, number, w);
     note_kill(g, number, w);
     x4_game_shots(g, number, w);
+    x4_game_blast(g, number, w, time);
 }
 
 static void take_client(X4Game *g, Keep *k, uint32_t n, const uint32_t *w, uint32_t *total)
@@ -862,6 +939,7 @@ int x4_game_snapshot(X4Game *g, X4Msg *m, uint32_t number)
     g->n_obit = 0;
     memcpy(g->heard_before, g->heard, sizeof g->heard);
     memset(g->heard, 0, sizeof g->heard);
+    x4_game_blasts_begin(g);
     uint32_t total = 0, at = 0, w[ENTITY_WORDS], old[ENTITY_WORDS];
     uint32_t *count = k.at;
     keep_word(&k, 0);
@@ -875,14 +953,14 @@ int x4_game_snapshot(X4Game *g, X4Msg *m, uint32_t number)
         while (old_number(&o) < n) {   /* not mentioned: as it was */
             const uint32_t same = old_number(&o);
             old_take(&o, w);
-            take_entity(g, &k, same, w, &total);
+            take_entity(g, &k, same, w, &total, time);
         }
         if (n == END_ENTITY) break;
         const uint32_t *prior = NULL;
         if (old_number(&o) == n) { old_take(&o, old); prior = old; }
         else if (load_baseline(g, n, &at, old)) prior = old;
         if (!read_entity(m, f, time, prior, w)) continue;
-        take_entity(g, &k, n, w, &total);
+        take_entity(g, &k, n, w, &total, time);
     }
     s->ents_total = total;
     if (!k.full && count) *count = total;
@@ -955,12 +1033,17 @@ void x4_game_level(X4Game *g)
     x4_game_history(g, NULL, 0);
     g->n_obit = g->n_obit_before = 0;
     memset(g->heard, 0, sizeof g->heard);
+    memset(g->boom, 0, sizeof g->boom);
+    memset(g->shock_of, 0, sizeof g->shock_of);
+    g->shock_index = g->shock_time = 0;
     weapons_reset(g);
 }
 
 void x4_game_string(X4Game *g, int index, const char *value)
 {
     if (index >= CS_MENUS && index < CS_MENUS + MENUS) snprintf(g->menu[index - CS_MENUS], sizeof g->menu[0], "%.23s", value);
+    if (index >= CS_SHELLSHOCKS && index < CS_SHELLSHOCKS + X4_SHOCKS)
+        g->shock_of[index - CS_SHELLSHOCKS] = !*value ? 0 : strstr(value, "flash") ? 1 : strstr(value, "concussion") ? 2 : 3;
     session_configstring(g->session, index, value);
 }
 

@@ -18,9 +18,10 @@ int viewmodel_init(GSGLOBAL *gs, Arena *perm);
 void viewmodel_select(GSGLOBAL *gs, unsigned weapon, unsigned camo);
 
 /* Draws over the finished world. fov: horizontal degrees; aim 0 hip .. 1 sights; kick 0..1 recoil; lower 0..1 dipped;
- * reload: progress 0..1 through the reload animation, negative when not reloading; sprint: what viewmodel_sprint gave.
+ * reload: progress 0..1 through the reload animation, negative when not reloading; sprint: what viewmodel_sprint gave;
+ * swing: progress 0..1 through a knife swing, negative when none.
  * Returns the triangles submitted. */
-unsigned viewmodel_draw(GSGLOBAL *gs, float fov, float aim, float kick, float lower, float reload, float sprint);
+unsigned viewmodel_draw(GSGLOBAL *gs, float fov, float aim, float kick, float lower, float reload, float sprint, float swing);
 
 /* Where among its sprint samples the loaded weapon is, to be called every frame it is drawn; negative when it is not
  * sprinting (or has no sprint animation). */

@@ -148,3 +148,8 @@ View model file buffer 560 to 568 KiB (largest weapon 577,280 B). With the fade 
 - USB and MMCE support: nine embedded IOP modules (163 KB) plus fileXio and the debug console on the EE side; the image grew about 214 KB.
 - In a running match at the old 4 MiB headroom, 816 KiB of the heap had never been used. `HEAP_HEADROOM` is now 3,584 KiB.
 - Boot probe 30,046 KiB, arenas 26,112 KiB, 3,934 KiB left. Free heap in a match was not measured again; about 630 KiB is expected.
+
+## Background file reader (2026-12-08, PCSX2)
+
+- Static data added: a 16 KiB thread stack and a 24 KiB camouflage patch buffer (the patch no longer goes through the frame scratch arena).
+- Boot log of a build with this change plus a temporary test hook: probe 29,981 KiB, arenas 26,112 KiB, 3,869 KiB left (3,584 required). Free heap in a match and the heavy maps were not re-measured.

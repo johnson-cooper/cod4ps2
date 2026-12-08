@@ -72,6 +72,8 @@ void x4_put32(X4Out *o, uint32_t v);
 
 #define X4_FRAMES 32   /* snapshots that can be remembered for the server to delta against */
 #define X4_OBITS 8     /* kill notices that can be in one snapshot */
+#define X4_BOOMS 16    /* explosions remembered at once */
+#define X4_SHOCKS 16   /* the server's shellshock names */
 
 typedef struct { uint32_t number, at, len; } X4Frame;   /* a kept snapshot: its message, and where in hist */
 
@@ -88,6 +90,10 @@ typedef struct {
     /* each player entity's event count when it was last seen, to hear its new shots; bit n: player n was in that snapshot */
     uint8_t event_at[SESSION_CLIENTS];
     uint32_t heard[2], heard_before[2];
+    /* explosions in view: the entity and its event count, when it was first seen, and whether this snapshot has it */
+    struct { uint32_t key; int32_t since; uint8_t used, seen; } boom[X4_BOOMS];
+    uint8_t shock_of[X4_SHOCKS];   /* what each of the server's shellshock names looks like (Session.shock_kind) */
+    uint32_t shock_index, shock_time;   /* of the newest one taken from the player state */
     uint32_t *base;          /* the entity baselines of the level, packed */
     uint32_t base_cap, base_len;   /* in words */
     uint32_t baselines;
@@ -119,6 +125,12 @@ int x4_game_has(const X4Game *g, uint32_t number);
 int x4_game_snapshot(X4Game *g, X4Msg *m, uint32_t number);
 /* One entity of a snapshot: a player's new fire events go to the session's shot list (x4_game_snapshot calls this). */
 void x4_game_shots(X4Game *g, uint32_t number, const uint32_t *words);
+/* One entity of a snapshot at server time `time`: an explosion goes to the session's blast list while it is new
+ * (x4_game_snapshot calls these; x4_game_blasts_begin once before a snapshot's entities). */
+void x4_game_blasts_begin(X4Game *g);
+void x4_game_blast(X4Game *g, uint32_t number, const uint32_t *words, int32_t time);
+/* The player state's shellshock (flashbang, stun, concussion): a new one is counted in the session. */
+void x4_game_shock(X4Game *g, const uint32_t *player_words);
 /* A new game state is coming: nothing of the last level's snapshots, menus or weapon list is kept. */
 void x4_game_level(X4Game *g);
 /* A configstring, from the game state or a later change. */

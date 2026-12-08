@@ -254,6 +254,76 @@ static void test_shots(const X4Fields *fields)
 #undef SEE
 }
 
+/* An explosion is taken while it is new, once however long its entity stays; a shellshock once. */
+static void test_blasts(const X4Fields *fields)
+{
+    static X4Fields f;
+    f = *fields;
+    f.at[X4F_E_TYPE] = 1; f.at[X4F_E_SEQUENCE] = 2; f.at[X4F_E_WEAPON] = 3; f.at[X4F_E_ORIGIN] = 4; f.at[X4F_E_EVENTS] = 8; f.at[X4F_E_CLIENT] = 12;
+    session_init(&sess, 0);
+    x4_game_init(&game, &f, &sess, base, 2048);
+    uint32_t w[16] = { 0, 0, 1, 37, 0, 0, 0, 0, 45, 0, 0, 0, 3 };
+#define SEE(num, t) do { sess.n_blasts = 0; x4_game_blasts_begin(&game); x4_game_blast(&game, num, w, t); } while (0)
+    SEE(100, 1000);
+    CHECK(sess.n_blasts == 1 && sess.blasts[0].what == 2 && sess.blasts[0].weapon == 37 && sess.blasts[0].num == 100 && sess.blasts[0].client == 3);
+    SEE(100, 1200);
+    CHECK(sess.n_blasts == 1);
+    SEE(100, 9000);                              /* a cloud's entity that stays: not a new explosion */
+    CHECK(sess.n_blasts == 0);
+    x4_game_blasts_begin(&game);                 /* gone, */
+    x4_game_blasts_begin(&game);
+    SEE(100, 9100);                              /* and the number used again */
+    CHECK(sess.n_blasts == 1);
+    w[1] = 4; w[8] = 44; SEE(101, 100);          /* a grenade still flying: its bounce events are not explosions */
+    CHECK(sess.n_blasts == 0);
+    w[8] = 46; SEE(101, 200);                    /* a rocket that hit keeps its missile entity */
+    CHECK(sess.n_blasts == 1 && sess.blasts[0].what == 2);
+    w[1] = 0; w[8] = 44; SEE(102, 100);          /* a bounce on a plain entity */
+    CHECK(sess.n_blasts == 0);
+    w[1] = 17 + 46; w[2] = 0; SEE(103, 100);     /* an entity that is only a rocket's explosion */
+    CHECK(sess.n_blasts == 1);
+    w[1] = 17 + 66; SEE(104, 100);               /* a kill notice is not */
+    CHECK(sess.n_blasts == 0);
+#undef SEE
+    static uint32_t ps[560];
+    x4_game_string(&game, 1954 + 1, "flashbang");
+    x4_game_string(&game, 1954 + 15, "concussion_grenade_mp");
+    ps[395] = 15; ps[396] = 40200; ps[397] = 5539;
+    x4_game_shock(&game, ps);
+    x4_game_shock(&game, ps);
+    CHECK(sess.shock_seq == 1 && sess.shock_kind == 2 && sess.shock_ms == 5539);
+    ps[395] = 1; ps[396] = 41000; x4_game_shock(&game, ps);
+    CHECK(sess.shock_seq == 2 && sess.shock_kind == 1);
+    ps[395] = 0; ps[396] = ps[397] = 0; x4_game_shock(&game, ps);
+    ps[395] = 99; ps[396] = 5; ps[397] = 10; x4_game_shock(&game, ps);   /* no such shock */
+    CHECK(sess.shock_seq == 2);
+}
+
+/* The knife lunges at the nearest enemy ahead within reach. */
+static void test_lunge(void)
+{
+    float yaw = 0.0f;
+    uint8_t dist = 0;
+    session_init(&sess, 0);
+    sess.client_num = 0;
+    sess.n_ents = 1;
+    sess.ents[0].etype = 1; sess.ents[0].num = sess.ents[0].client = 1;
+    sess.ents[0].origin[1] = 100.0f;             /* due +y: yaw 90 */
+    CHECK(session_melee_target(&sess, 80.0f, &yaw, &dist) == 1 && yaw > 89.0f && yaw < 91.0f && dist == 100);
+    CHECK(session_melee_target(&sess, -265.0f, &yaw, &dist) == 1);
+    CHECK(session_melee_target(&sess, 0.0f, &yaw, &dist) == 0);     /* not looking at them */
+    sess.team[0] = sess.team[1] = 1;
+    CHECK(session_melee_target(&sess, 90.0f, &yaw, &dist) == 0);    /* a team mate */
+    sess.team[1] = 2;
+    CHECK(session_melee_target(&sess, 90.0f, &yaw, &dist) == 1);
+    sess.ents[0].origin[1] = 400.0f;
+    CHECK(session_melee_target(&sess, 90.0f, &yaw, &dist) == 0);    /* too far */
+    sess.ents[0].origin[1] = 30.0f;
+    CHECK(session_melee_target(&sess, 90.0f, &yaw, &dist) == 0);    /* close enough without */
+    sess.ents[0].origin[1] = 100.0f; sess.ents[0].etype = 2;
+    CHECK(session_melee_target(&sess, 90.0f, &yaw, &dist) == 0);    /* a body */
+}
+
 /* Cut and random messages: refused or taken, never out of bounds (build with /fsanitize=address to have that checked). */
 static void test_garbage(X4Fields *f)
 {
@@ -289,6 +359,8 @@ int main(void)
     test_game(&f);
     test_delta(&f);
     test_shots(&f);
+    test_blasts(&f);
+    test_lunge();
     test_garbage(&f);
     printf("x4game: %s\nRESULT: %s\n", fails ? "FAIL" : "PASS", fails ? "FAIL" : "PASS");
     return fails != 0;

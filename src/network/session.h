@@ -72,7 +72,7 @@ typedef struct {
     struct SessEnt ents[SESSION_ENTS];
     struct SessBlast blasts[SESSION_BLASTS];
     uint32_t n_blasts;
-    uint32_t shock_seq;              /* counts `shellshock` commands */
+    uint32_t shock_seq;              /* counts shellshocks: the `shellshock` command, or the player state's on CoD4x */
     uint8_t shock_kind;              /* 0 ended, 1 flashbang, 2 concussion grenade, 3 other */
     int32_t shock_ms;
     uint8_t slot_type[4];            /* d-pad action slots: 1 a weapon, 2 alternate mode, 3 night vision */
@@ -119,6 +119,10 @@ void session_configstring(Session *s, int index, const char *value);
 int session_on_message(Session *s, const uint8_t *msg, uint32_t len);
 /* Queues a reliable command for the server ("statsdone", "mr 7 team_marinesopfor autoassign", ...). Returns 0 if the queue is full. */
 int session_command(Session *s, const char *text);
+/* The knife lunge: the PC game tells the server which way and how far the enemy in front of the player is, and without
+ * it a swing only reaches what is at arm's length. yaw is the view's, in degrees. 1 if there is an enemy to lunge at,
+ * with its direction (degrees) and distance (units) for UserCmd's melee_charge fields. */
+int session_melee_target(const Session *s, float yaw, float *charge_yaw, uint8_t *charge_dist);
 /* Records one usercmd to send (the newest SESSION_REDUNDANT are repeated in every message). */
 void session_push_cmd(Session *s, const UserCmd *c);
 /* Builds the client message (netchan payload). Returns its length, or 0 if cap is too small. */

@@ -163,6 +163,33 @@ void fx_draw(GSGLOBAL *gs, const Camera *c, uint32_t now)
     gs->PrimAlphaEnable = saved_alpha;
 }
 
+void fx_slash(GSGLOBAL *gs, float t)
+{
+    if (t < 0.08f || t > 0.62f) return;
+    const float k = (t - 0.08f) / 0.54f;
+    const float head = k * 1.8f > 1.0f ? 1.0f : k * 1.8f, tail = k < 0.35f ? 0.0f : (k - 0.35f) / 0.65f;
+    const unsigned alpha = (unsigned)(96.0f * (1.0f - k * k));
+    const int saved = gs->PrimAlphaEnable;
+    gs->PrimAlphaEnable = GS_SETTING_ON;
+    gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 2, 0, 1, 0), 0);   /* adds light */
+    const u64 edge = GS_SETREG_RGBAQ(0xd0, 0xd8, 0xe0, alpha, 0), none = GS_SETREG_RGBAQ(0xd0, 0xd8, 0xe0, 0, 0);
+    float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;
+    for (int i = 0; i <= 12; i++) {   /* a curve from upper right to lower left, thickest in the middle */
+        const float u = tail + (head - tail) * (float)i / 12.0f, v = 1.0f - u;
+        const float x = (float)SCREEN_W * (v * v * 0.86f + 2.0f * v * u * 0.58f + u * u * 0.18f);
+        const float y = (float)SCREEN_H * (v * v * 0.28f + 2.0f * v * u * 0.40f + u * u * 0.76f);
+        const float w = 26.0f * sinf((float)i / 12.0f * 3.14159265f);
+        const float nx = x + w * 0.6f, ny = y + w;
+        if (i) {
+            gsKit_prim_triangle_gouraud_3d(gs, ax, ay, 0xFFFF, x, y, 0xFFFF, bx, by, 0xFFFF, edge, edge, none);
+            gsKit_prim_triangle_gouraud_3d(gs, x, y, 0xFFFF, nx, ny, 0xFFFF, bx, by, 0xFFFF, edge, none, none);
+        }
+        ax = x; ay = y; bx = nx; by = ny;
+    }
+    gs->PrimAlphaEnable = saved;
+    gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
+}
+
 void fx_wash(GSGLOBAL *gs, unsigned r, unsigned g, unsigned b, unsigned alpha)
 {
     if (!alpha) return;

@@ -10,6 +10,7 @@
 #include "debug/shot.h"
 #include "collision/clp.h"
 #include "filesystem/fs.h"
+#include "filesystem/loader.h"
 #include "filesystem/pak.h"
 #include "memory/arena.h"
 #include "platform/gfx.h"
@@ -52,7 +53,9 @@ static uint32_t shock_left(uint32_t now)
 static unsigned g_upload_at = 0xffffu;   /* the next stat to send; past the end = nothing to send */
 static int g_uploading;
 static int g_slot_req;                 /* a d-pad action slot pressed since the last usercmd: 1..4 */
-static uint16_t g_tapped;              /* grenade and fire buttons pressed since the last usercmd: a tap is not lost */
+static uint16_t g_tapped;              /* knife, grenade and fire buttons pressed since the last usercmd: a tap is not lost */
+#define PM_INTERMISSION 5u              /* the player state's type between the end of a match and the next */
+#define SWING_MS 450u                   /* how long the knife swing is shown */
 static uint8_t g_wt_kind[256], g_wt_alt[256];   /* weapons.tbl: explosive kind and alternate-mode weapon */
 static int g_sw_req;                   /* triangle pressed since the last usercmd */
 static int g_stance, g_jump_block;     /* wanted stance: 0 stand, 1 crouch, 2 prone; a jump press that only stands up is not also a jump */
@@ -239,7 +242,7 @@ static void aim_update(const Session *s, const PadState *pad, int alive, float d
     const unsigned w = s->ps_weapon < 256u ? s->ps_weapon : 0u;
     if (!alive || !w) { g_aim = 0.0f; g_aim_fov = 65.0f; was_held = 0; return; }
     const unsigned ws = (unsigned)s->weapon_state;
-    const int busy = (ws >= 1u && ws <= 4u) || (ws >= 7u && ws <= 11u) || (ws >= 15u && ws <= 24u);   /* switching, reloading, throwing, sprinting */
+    const int busy = (ws >= 1u && ws <= 4u) || (ws >= 7u && ws <= 24u);   /* switching, reloading, knifing, throwing, sprinting */
     const int held = (pad->down & PB_L2) && !busy;
     if (held != was_held) { was_held = held; since = now; }
     const float tin = g_wt_tin[w] ? (float)g_wt_tin[w] : 250.0f, tout = g_wt_tout[w] ? (float)g_wt_tout[w] : 250.0f;
@@ -631,6 +634,7 @@ int main(int argc, char **argv)
         arena_reset_to(perm, mark);
     }
     net_start();
+    loader_start();
     if (!audio_start(mem_arena(ARENA_PERM)))   /* after net_start: it enables loading modules from memory */
         printf("audio: off\n");
     audio_set_level(g_profile.volume);
@@ -793,7 +797,7 @@ int main(int argc, char **argv)
             }
         }
         if (pad.pressed & PB_TRIANGLE) g_sw_req = 1;   /* latched: the usercmd rate is lower than the frame rate */
-        g_tapped |= pad.pressed & (PB_R1 | PB_R2 | PB_L1);
+        g_tapped |= pad.pressed & (PB_R1 | PB_R2 | PB_R3 | PB_L1);
         if (pad.pressed & PB_UP) g_slot_req = 1;       /* console action slots: up, down, left, right */
         if (pad.pressed & PB_DOWN) g_slot_req = 2;
         if (pad.pressed & PB_LEFT) g_slot_req = 3;
@@ -973,7 +977,7 @@ int main(int argc, char **argv)
                     }
                     if (g_sw_to && (sess.ps_weapon == g_sw_to || (int32_t)(net_ms - g_sw_until) > 0)) g_sw_to = 0;
                     uc.weapon = (uint16_t)(g_sw_to ? g_sw_to : held);   /* a zero asks for none */
-                    {   /* CoD4 button bits (sim pm button::*): R2 fire, L2 aim down sights, R1 frag, L1 special grenade, cross jump, circle crouch, square reload, triangle melee, L3 sprint */
+                    {   /* CoD4 button bits (sim pm button::*): R2 fire, L2 aim down sights, R1 frag, L1 special grenade, cross jump, circle crouch, square reload, R3 melee, L3 sprint */
                         const uint32_t d = pad.down | g_tapped;
                         g_tapped = 0;
                         uint32_t b = slot_buttons;
@@ -981,7 +985,10 @@ int main(int argc, char **argv)
                         if (d & PB_R1) b |= 1u << 14;   /* the server runs the throw: held cooks, released throws */
                         if (d & PB_L1) b |= 1u << 15;
                         if (d & PB_L3) b |= 1u << 1;
-                        if (d & PB_R3) b |= 1u << 2;   /* melee on R3, as on the console (triangle switches weapons) */
+                        if (d & PB_R3) {   /* melee on R3, as on the console (triangle switches weapons) */
+                            b |= 1u << 2;
+                            session_melee_target(&sess, aim_yaw, &uc.melee_charge_yaw, &uc.melee_charge_dist);
+                        }
                         if (d & PB_SQUARE) b |= 1u << 4 | 1u << 5;   /* reload, and the console's use-or-reload: plant, defuse */
                         if (g_stance == 1) b |= 1u << 9;
                         if (g_stance == 2) b |= 1u << 8;
@@ -1226,7 +1233,9 @@ int main(int argc, char **argv)
                     } else if (b->what == 3) {
                         const int32_t age = sess.snap_time - b->start;
                         fx_add(FX_SMOKE, 0x80000000u | (uint32_t)b->num << 20 | ((uint32_t)b->start & 0xfffffu), b->origin, net_ms, age > 0 ? (uint32_t)age : 0u);
-                    } else if (kind != FX_SMOKE && fx_add(kind > FX_CONCUSSION ? FX_FRAG : kind, (uint32_t)b->num << 8 | b->seq, b->origin, net_ms, 0)) {
+                    } else if (kind == FX_SMOKE) {   /* the smoke grenade's own event: the cloud starts here (a CoD4x server sends nothing else) */
+                        fx_add(FX_SMOKE, (uint32_t)b->num << 8 | b->seq, b->origin, net_ms, 0);
+                    } else if (fx_add(kind > FX_CONCUSSION ? FX_FRAG : kind, (uint32_t)b->num << 8 | b->seq, b->origin, net_ms, 0)) {
                         const float dx = b->origin[0] - here[0], dy = b->origin[1] - here[1], dz = b->origin[2] - here[2];
                         const float d = sqrtf(dx * dx + dy * dy + dz * dz);
                         audio_boom(kind == FX_FLASHBANG, d < 300.0f ? 100u : (unsigned)(30000.0f / d));
@@ -1291,6 +1300,14 @@ int main(int argc, char **argv)
                 }
                 const float want = (ws >= 15u && ws <= 20u) ? 1.0f : (reloading && !rms_) ? 0.55f : (ws >= 1u && ws <= 4u) ? 0.8f : (ws >= 22u && ws <= 24u && !viewmodel_has_sprint()) ? 0.4f : 0.0f;
                 const float sprint = viewmodel_sprint(ws == 22u || ws == 23u, net_ms);   /* weapon states: into the sprint, looping */
+                static uint32_t swing_from;   /* weapon states 12-14: a knife swing */
+                static int was_melee;
+                const int melee = ws >= 12u && ws <= 14u;
+                if (melee && !was_melee) swing_from = net_ms ? net_ms : 1u;
+                was_melee = melee;
+                float swing = -1.0f;
+                if (swing_from && net_ms - swing_from < SWING_MS) swing = (float)(net_ms - swing_from) / (float)SWING_MS;
+                else swing_from = 0;
                 if (w != last_weapon) { kick = 0.0f; lower = 1.0f; }
                 lower += (want - lower) * 0.2f;
                 if (fabsf(want - lower) < 0.02f) lower = want;   /* settle exactly, so the resting weapon is not rebuilt every frame */
@@ -1298,10 +1315,11 @@ int main(int argc, char **argv)
                 {
                     static unsigned frames;
                     const uint32_t t0 = ee_cycles();
-                    const unsigned tris = viewmodel_draw(gs, g_aim_fov, g_aim, kick, lower, reload, sprint);
+                    const unsigned tris = viewmodel_draw(gs, g_aim_fov, g_aim, kick, lower, reload, sprint, swing);
                     if (++frames % 300u == 0u) printf("viewmodel: %u tris, %.1f ms EE\n", tris, (double)ms_since(t0));
                     if (kick > 0.7f)   /* the first two frames after a shot */
                         viewmodel_flash(gs, g_aim_fov, g_aim, kick, frames);
+                    if (swing >= 0.0f) fx_slash(gs, swing);
                 }
                 kick *= 0.75f;
             }
@@ -1528,12 +1546,18 @@ int main(int argc, char **argv)
                 hits_draw(gs, &sess, aim_yaw, net_ms);
                 if (!(pad.down & PB_SELECT)) hud_feed(gs, &sess, net_ms);
             }
-            if (clear && (pad.down & PB_SELECT)) {   /* scoreboard while Select is held; the server sends the rows when asked */
+            gs->PrimAlphaEnable = GS_SETTING_OFF;
+        }
+        {   /* The scoreboard: while Select is held, and by itself when the match is over (the player state is then the
+             * intermission's, with no health, so this is not part of the living player's HUD). The server sends the
+             * rows when asked. */
+            const int over = in_game && sess.pm_type == PM_INTERMISSION;
+            if (in_game && !menu_active() && (over || (pad.down & PB_SELECT))) {
                 static uint32_t asked_ms;
                 if ((pad.pressed & PB_SELECT) || net_ms - asked_ms >= 2000u) { asked_ms = net_ms; session_command(&sess, "score"); }
-                hud_scoreboard(gs, &sess, hs.gametype);
+                hud_scoreboard(gs, &sess, conn.state == CONN_COD4X ? x4.gs.gametype : "");
+                gs->PrimAlphaEnable = GS_SETTING_OFF;
             }
-            gs->PrimAlphaEnable = GS_SETTING_OFF;
         }
         if (conn_started && !in_game && !menu_active()) {   /* joining, or the server was lost and we are trying again */
             OverlayLine l;

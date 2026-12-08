@@ -19,6 +19,8 @@ int fx_add(unsigned kind, uint32_t key, const float pos[3], uint32_t now, uint32
 void fx_clear(void);
 /* Draws the live effects: after the world and players, before the held weapon. */
 void fx_draw(GSGLOBAL *gs, const Camera *c, uint32_t now);
+/* The streak of a knife swing across the view: t 0..1 through the swing. */
+void fx_slash(GSGLOBAL *gs, float t);
 /* A full-screen blend towards (r, g, b); alpha 0..128. */
 void fx_wash(GSGLOBAL *gs, unsigned r, unsigned g, unsigned b, unsigned alpha);
 

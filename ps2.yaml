@@ -9,6 +9,7 @@ targets:
       - src/platform/gfx.c
       - src/platform/pad.c
       - src/filesystem/fs.c
+      - src/filesystem/loader.c
       - src/filesystem/pak.c
       - src/collision/clp.c
       - src/collision/clp_trace.c

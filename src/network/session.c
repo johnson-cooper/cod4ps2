@@ -1,6 +1,7 @@
 /* See session.h. SPDX-License-Identifier: GPL-3.0-only */
 #include "network/session.h"
 
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -581,6 +582,35 @@ int session_command(Session *s, const char *text)
     memcpy(s->out_cmd[s->out_pending], text, n);
     s->out_cmd[s->out_pending][n] = 0;
     s->out_pending++;
+    return 1;
+}
+
+#define LUNGE_RANGE 128.0f   /* aim_automelee_range */
+#define LUNGE_NEAR 56.0f     /* closer than this a swing connects as it is */
+#define LUNGE_CONE 30.0f     /* degrees either side of the view */
+
+int session_melee_target(const Session *s, float yaw, float *charge_yaw, uint8_t *charge_dist)
+{
+    const unsigned mine = s->client_num < SESSION_CLIENTS ? s->team[s->client_num] : 0u;
+    float best = LUNGE_RANGE + 1.0f, best_yaw = 0.0f;
+    for (uint32_t i = 0; i < s->n_ents; i++) {
+        const struct SessEnt *e = &s->ents[i];
+        if (e->etype != 1 || e->num == s->client_num) continue;
+        if ((mine == 1u || mine == 2u) && e->client < SESSION_CLIENTS && s->team[e->client] == mine) continue;
+        const float dx = e->origin[0] - s->origin[0], dy = e->origin[1] - s->origin[1], dz = e->origin[2] - s->origin[2];
+        const float d = sqrtf(dx * dx + dy * dy);
+        if (d >= best || dz > 60.0f || dz < -60.0f) continue;
+        const float to = atan2f(dy, dx) * 57.29578f;
+        float off = fmodf(to - yaw, 360.0f);
+        if (off > 180.0f) off -= 360.0f;
+        if (off < -180.0f) off += 360.0f;
+        if (off > LUNGE_CONE || off < -LUNGE_CONE) continue;
+        best = d;
+        best_yaw = to;
+    }
+    if (best > LUNGE_RANGE || best < LUNGE_NEAR) return 0;   /* nothing in reach, or already there */
+    *charge_yaw = best_yaw;
+    *charge_dist = (uint8_t)best;
     return 1;
 }
 
