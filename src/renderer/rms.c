@@ -8,6 +8,8 @@
 
 static uint32_t rd32(const uint8_t *b, size_t o) { uint32_t v; memcpy(&v, b + o, 4); return v; }
 
+static uint16_t rd16(const uint8_t *b, size_t o) { uint16_t v; memcpy(&v, b + o, 2); return v; }
+
 static int pow2(unsigned v) { return v != 0 && (v & (v - 1)) == 0; }
 
 unsigned rms_tex_mip_count(unsigned w, unsigned h)
@@ -109,7 +111,43 @@ int rms_load(Rms *r, const Pak *pak, const char **err)
                 if (r->inst[i].model >= r->n_props) FAIL("instance model out of range");
         }
     }
+    {   /* occlusion is optional too */
+        uint32_t vs = 0;
+        const uint8_t *v = (const uint8_t *)pak_find(pak, "rms/vis", &vs);
+        if (v) {
+            if (vs < 28u || rd32(v, 0) != RMS_VIS_VERSION) FAIL("rms/vis header invalid");
+            const uint32_t items = rd32(v, 4), n_rows = rd32(v, 8);
+            memcpy(r->vis_origin, v + 12, 8);
+            memcpy(&r->vis_cell, v + 20, 4);
+            r->vis_nx = rd16(v, 24);
+            r->vis_ny = rd16(v, 26);
+            if (items != r->n_world_batches + r->n_inst) FAIL("rms/vis made for another mesh");
+            if (!isfinite(r->vis_origin[0]) || !isfinite(r->vis_origin[1]) || !isfinite(r->vis_cell) || !(r->vis_cell > 0.0f) || n_rows >= RMS_VIS_NO_ROW) FAIL("rms/vis grid invalid");
+            const uint64_t n_cells = (uint64_t)r->vis_nx * r->vis_ny, records = (n_cells * 6u + 3u) / 4u * 4u;
+            r->vis_row_bytes = (uint32_t)(((uint64_t)items + 7u) / 8u);
+            if (28u + records + (uint64_t)n_rows * r->vis_row_bytes != vs) FAIL("rms/vis size invalid");
+            r->vis_cells = v + 28;
+            r->vis_rows = v + 28 + records;
+            r->vis_n_rows = n_rows;
+            for (uint64_t i = 0; i < n_cells; i++) {
+                const uint16_t row = rd16(r->vis_cells, (size_t)i * 6u);
+                if (row != RMS_VIS_NO_ROW && row >= n_rows) FAIL("rms/vis row out of range");
+            }
+        }
+    }
     return 1;
+}
+
+const uint8_t *rms_vis_row(const Rms *r, float x, float y, float z)
+{
+    if (!r->vis_cells) return 0;
+    const float fx = (x - r->vis_origin[0]) / r->vis_cell, fy = (y - r->vis_origin[1]) / r->vis_cell;
+    if (!(fx >= 0.0f && fy >= 0.0f && fx < (float)r->vis_nx && fy < (float)r->vis_ny)) return 0;
+    const uint8_t *c = r->vis_cells + ((size_t)(uint32_t)fy * r->vis_nx + (uint32_t)fx) * 6u;
+    const uint16_t row = rd16(c, 0);
+    if (row == RMS_VIS_NO_ROW) return 0;
+    if (z < (float)(int16_t)rd16(c, 2) - RMS_VIS_Z_SLACK || z > (float)(int16_t)rd16(c, 4) + RMS_VIS_Z_SLACK) return 0;
+    return r->vis_rows + (size_t)row * r->vis_row_bytes;
 }
 
 const char *rms_material_name(const Rms *r, uint32_t material)

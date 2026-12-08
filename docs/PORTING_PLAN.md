@@ -136,6 +136,7 @@ Not done: lightmaps / baked lighting, normals (static light in the VU1 path deri
 14. CoD4x movement, kill feed and scoreboard (2026-12-07, PCSX2): eight-way movement as the protocol carries it, an even view clock, obituary events, the `b` score command.
 15. HUD, class screens and progression (2026-12-07, PCSX2): `ui.hud` from the install, mode-aware score line, weapon pictures and perk icons, ranks, XP and unlocks.
 16. Camouflages and other players' gunfire (2026-12-07, PCSX2): six finishes on the first-person weapon, chosen in Create a Class; other players' shots heard with distance and direction.
+17. Occlusion culling (2026-12-08, desktop and PCSX2): the converter works out per 256-unit cell what is behind walls (`rms/vis`), and the PS2 skips those world surfaces and props. Next: distance levels of detail for characters (more than the present two) and props.
 
 ## Not done (2026-12-07)
 

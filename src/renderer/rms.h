@@ -60,8 +60,19 @@ typedef struct {
     uint32_t n_props, n_inst;
     const RmsProp *props;
     const RmsInst *inst;
+    /* Precalculated occlusion (rms/vis, optional). Items are the world batches, then the placements. */
+    const uint8_t *vis_cells, *vis_rows;
+    float vis_origin[2], vis_cell;
+    uint32_t vis_nx, vis_ny, vis_row_bytes, vis_n_rows;
 } Rms;
+#define RMS_VIS_VERSION 1u
+#define RMS_VIS_NO_ROW 0xFFFFu
+#define RMS_VIS_Z_SLACK 8.0f      /* world units an eye may be outside a cell's sampled heights */
 
+/* What can be seen from this eye position (world units): one bit per item, or NULL when everything has to be drawn
+ * (no occlusion data, outside the cells, or higher or lower than any eye that was sampled there). */
+const uint8_t *rms_vis_row(const Rms *r, float x, float y, float z);
+static inline int rms_vis_bit(const uint8_t *row, uint32_t item) { return (row[item >> 3] >> (item & 7u)) & 1; }
 /* Returns 1 on success; on failure 0 and *err = static message. */
 int rms_load(Rms *r, const Pak *pak, const char **err);
 const char *rms_material_name(const Rms *r, uint32_t material);

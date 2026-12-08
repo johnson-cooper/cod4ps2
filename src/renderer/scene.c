@@ -1081,7 +1081,7 @@ static int props_init(Arena *perm, const Rms *r)
 }
 
 /* Which placements are drawn this frame: in view, large enough on screen, nearest first until the triangle budget is spent. */
-static void props_cull(const View *v, const Rms *r, float nx, float ny)
+static void props_cull(const View *v, const Rms *r, float nx, float ny, const uint8_t *seen)
 {
     g_npsel = 0;
     g_prop_cyc = 0;
@@ -1089,6 +1089,7 @@ static void props_cull(const View *v, const Rms *r, float nx, float ny)
     const uint32_t t0 = ee_cycles();
     unsigned n = 0;
     for (uint32_t i = 0; i < r->n_inst && n < PROP_VIS_MAX; i++) {
+        if (seen && !rms_vis_bit(seen, r->n_world_batches + i)) continue;   /* behind walls from here */
         const float rad = g_isph[i][3];
         const float dx = g_isph[i][0] - v->pos.x, dy = g_isph[i][1] - v->pos.y, dz = g_isph[i][2] - v->pos.z;
         const float d2 = dx * dx + dy * dy + dz * dz;
@@ -1304,7 +1305,9 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
     st->w_tex_total = g_tex_total;
     st->w_tris_textured = 0;
 
-    /* 1. Batch-level cull: bounding sphere against the view volume and draw distance, whole clusters first. */
+    /* 1. Batch-level cull: what is behind walls from this part of the map (precalculated, if the pack has it), then bounding
+     * sphere against the view volume and draw distance, whole clusters first. */
+    const uint8_t *seen = rms_vis_row(r, v.pos.x * (1.0f / WORLD_SCALE), v.pos.z * (1.0f / WORLD_SCALE), v.pos.y * (1.0f / WORLD_SCALE));
     static Vis vis[MAX_VIS], vis_tmp[MAX_VIS];   /* 64 KiB each: too big for the stack */
     unsigned nvis = 0;
     const float nx = sqrtf(1.0f + v.gx * v.gx), ny = sqrtf(1.0f + v.gy * v.gy);   /* plane normal lengths */
@@ -1317,6 +1320,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
         const unsigned end = c0 + CULL_CLUSTER < g_ncull ? c0 + CULL_CLUSTER : g_ncull;
         for (unsigned i = c0; i < end && nvis < MAX_VIS; i++) {
             const CullRec *q = &g_cull[i];
+            if (seen && !rms_vis_bit(seen, q->batch)) continue;
             if (where != 2 && !sphere_in_view(&v, &q->x, nx, ny)) continue;
             const float ctr[3] = { q->x - v.pos.x, q->y - v.pos.y, q->z - v.pos.z };
             const float d2 = ctr[0] * ctr[0] + ctr[1] * ctr[1] + ctr[2] * ctr[2];
@@ -1339,7 +1343,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
     }
     st->w_batches_in_view = nvis;
     sort_by_key(vis, vis_tmp, nvis);
-    props_cull(&v, r, nx, ny);
+    props_cull(&v, r, nx, ny, seen);
     unsigned prop_ee = PROP_EE_TRIS;
     st->w_cyc_cull = ee_cycles() - c_start;
 

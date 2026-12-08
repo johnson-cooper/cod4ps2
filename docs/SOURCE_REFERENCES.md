@@ -84,3 +84,7 @@ Embedded unchanged from the PS2Build packages: iomanX, fileXio, sio2man, padman,
 ## VU1 status register (2026-12-07)
 
 `0x10003900` = `VIF0_R0` per the PS2SDK register headers; `VPU_STAT` is COP2 control register 29.
+
+## Precalculated occlusion (2026-12-08)
+
+`tools/asset_converter/src/pvs.rs` is this project's own code: a software depth buffer over the exported render mesh, the general "potentially visible set by sampling" technique. No code was taken from other projects, and the game's own visibility data is not used (the maps carry no usable set).

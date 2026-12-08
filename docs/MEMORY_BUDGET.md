@@ -72,6 +72,8 @@ Texture release (PCSX2, 2026-12-07): `rms/texdata` is now the last section of th
 
 mp_carentan (PCSX2, 2026-12-07): with the default converter settings (222 806 triangles) the VU1 streams do not fit. Converting it with `COD4PS2_MIN_TRI_AREA=30` (drops triangles smaller than 30 square units; 146 415 triangles remain, so small props lose detail) gives a 6.7 MB render pack, a map arena peak of 19 200 / 21 504 KiB, 0 failures and VU1 active at 20 FPS in the spawn view. The default minimum is 0.25; the knob only exists in the converter (`render.rs`) and changes nothing unless set.
 
+All maps with occlusion data, smooth vertex light and the corrected bake (PCSX2, 2026-12-08), map arena KiB used of 21 760 after the world load, 0 failed loads, VU1 active on all 20: backlot 18 335, bloc 19 512, bog 7 268, broadcast 13 396, carentan 21 014, cargoship 13 817, citystreets 20 186, convoy 21 601, countdown 20 250, crash 11 954, creek 17 495, crossfire 18 035, farm 16 515, killhouse 7 874, overgrown 20 394, pipeline 19 160, shipment 3 835, showdown 12 623, strike 21 561, vacant 8 975. Tightest: Convoy 159 KiB free, Strike 199 KiB. Perm arena of 3 200 KiB: highest is Showdown at 3 175.
+
 ## First-person weapon (2026-12-07, PCSX2)
 
 - Arenas (figures at that step; see the next section): perm grew to 2,560 KiB and tex shrank to 256 KiB (only the 48 KiB of placeholder textures use it); total 25,344 KiB. Boot log: 30,763 KiB above the image, 5,419 KiB left after the arenas (4,096 KiB is the required headroom).

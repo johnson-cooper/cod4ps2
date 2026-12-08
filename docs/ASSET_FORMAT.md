@@ -110,6 +110,22 @@ Barrels, wrecks, crates, trees and the like. One mesh per model, stored as ordin
 
 Sources (`tools/asset_converter/src/props.rs`): the GfxWorld static models and `script_model` entities named `destructible` or `animated_model` (drawn undamaged and still), only where the model has collision (`contents != 0`, `coll_lod >= 0`). Left out: models without collision (grass, bushes, facades), the loose clutter of the clipmap's dynamic entities, radius under 18 units, and placements more than 1500 units outside the spawns' box. Meshes share a budget of 22 000 triangles per map (11 000 on `mp_convoy`; `COD4PS2_PROP_TRIS` overrides), by size and use, vehicles at least 600 each; they start from an authored level of detail and are reduced further with quadric half-edge collapses (`decimate.rs`). Textures that only props use are at most 64 x 64. Prop vertices have a flat tint (no baked light). `render --no-props` leaves them out.
 
+## Smooth vertex light (2026-12-08)
+
+`render` multiplies a directional term into each vertex tint (`render::smooth_light`; `--no-smooth-light` skips it): `0.84 + 0.28 * (n . L)` with L = (0.45, 0.30, 0.84) and n the vertex normal turned to the front of its triangle. The GS blends it across the triangle (Gouraud), so curved surfaces shade smoothly. World vertices that differ only in normal are no longer welded, so packs grow a little. Prop light is in model space and does not follow a placement's turn. The PS2 program needs no change.
+
+## Precalculated occlusion (`rms/vis`; optional)
+
+What cannot be seen from a part of the map is not drawn from there. `render` works it out (`tools/asset_converter/src/pvs.rs`; `--no-occlusion` leaves it out) from the geometry it has just written, not from the collision brushes. The playable floor is divided into cells of 256 x 256 units. From eye positions about every 80 units (up to 40 outside the cell), at heights of 12, 40, 62 and 100 units, the opaque world triangles are drawn into six 320 x 320 depth buffers, and every world batch and prop placement (as the box round its bounding sphere) that passes the depth test is kept. Cut-outs, blended and additive surfaces and props hide nothing. Each cell then also takes in what its four neighbours see.
+
+| Part | Content |
+|---|---|
+| header, 28 B | u32 version (1), n_items, n_rows; f32 origin_x, origin_y, cell size; u16 nx, ny |
+| nx x ny records, 6 B, padded to 4 | u16 row (0xFFFF = no data), i16 lowest and highest eye sampled |
+| n_rows rows | (n_items + 7) / 8 bytes, one bit per item: world batches, then placements; equal rows are stored once |
+
+The section comes before `rms/texdata`. It does not change the RMS version: packs without it are drawn as before, and older programs ignore it. The PS2 draws everything when the eye is outside the grid, in a cell without data, or more than 8 units above or below the heights sampled there.
+
 ## First-person weapon (`w<index>.vmd`)
 
 Written by `cod4ps2-convert viewmodels` (format "VMD4": two poses, reload frames, sprint motion as rigid parts, textures, hip and aim muzzle points); the layout is documented at the top of `tools/asset_converter/src/viewmodel.rs` and checked on load by `src/renderer/viewmodel.c`. Derived from the install: never commit or share these files.

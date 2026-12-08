@@ -9,7 +9,7 @@ in C for the PS2's own hardware. It joins a CoD4x server over the network adapte
 
 ## Status
 
-Early, playable, and rough in places. Version 0.0.3 is a public preview.
+Early, playable, and rough in places. Version 0.0.4 is a public preview.
 
 | Where | State |
 |---|---|
@@ -20,6 +20,7 @@ Early, playable, and rough in places. Version 0.0.3 is a public preview.
 **What works**
 
 - All 20 stock multiplayer maps of version 1.7, textured, drawn by a custom VU1 microprogram
+- Precalculated occlusion culling (what is behind walls is not drawn) and smooth lighting baked into the maps
 - Movement with prediction: walk, sprint, jump, crouch, prone
 - Weapons with first-person models, camouflage, reload animation, aiming, grenades, knife and sounds
 - Other players, kill feed, scoreboard, hit markers, map rotation and automatic rejoin
@@ -46,8 +47,8 @@ The full list is in [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md).
 
 1. Download the latest release and unzip it into an empty folder.
 2. Run `cod4ps2-convert.exe`. It looks for your game in the usual Steam library folders and asks for the folder if it
-   cannot find it. Conversion takes a few minutes and creates a `cod4ps2` folder next to the program. Your game folder is
-   only read, never changed.
+   cannot find it. Converting all maps takes about half an hour on a recent PC,
+   mostly to work out what is hidden behind walls. It creates a `cod4ps2` folder next to the program. Your game folder is only read, never changed.
 3. Copy `cod4ps2.elf` **and** the `cod4ps2` folder, side by side, to your USB drive or MMCE device.
 4. Start `cod4ps2.elf` with a homebrew launcher such as wLaunchELF.
 5. In the main menu choose **Connect to IP**, type your server's address and press START.

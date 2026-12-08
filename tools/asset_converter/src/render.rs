@@ -23,10 +23,29 @@ pub struct RawVert {
 
 /// Decodes one packed world vertex (44 B): xyz f32 x3, binormal sign f32, rgba u8 x4, uv f32 x2, lightmap uv f32 x2,
 /// packed normal u32, packed tangent u32.
-/// CoD4 PackedUnitVec: three biased bytes and a scale byte; component = (byte - 127) * (scale - 192) / 32767.
+/// CoD4 PackedUnitVec: three biased bytes and a scale byte. This returns the INWARD direction at about half length (the
+/// game's own scale is `(s + 192) / 32385`, as viewmodel.rs reads it); the winding and occluder code rely on that sign.
 pub fn unpack_normal(p: [u8; 4]) -> [f32; 3] {
     let k = (p[3] as f32 - 192.0) / 32767.0;
     [(p[0] as f32 - 127.0) * k, (p[1] as f32 - 127.0) * k, (p[2] as f32 - 127.0) * k]
+}
+
+/// Direction of the smooth light, world axes (z up).
+const LIGHT_DIR: [f32; 3] = [0.45, 0.30, 0.84];
+
+/// Directional light of one vertex, multiplied into its tint: the PS2 blends it across each triangle (Gouraud), so curved
+/// surfaces shade smoothly. `face` is the cross product of the triangle as wound in the pack, which points into the
+/// surface; the vertex normal is turned to the other side of it, whatever sign it was stored with.
+pub fn smooth_light(colour: [u8; 4], normal: [f32; 3], face: [f32; 3]) -> [u8; 4] {
+    let len = (0..3).map(|k| normal[k] * normal[k]).sum::<f32>().sqrt();
+    if !(len > 1e-6) { return colour; }
+    let side = if (0..3).map(|k| normal[k] * face[k]).sum::<f32>() > 0.0 { -1.0 } else { 1.0 };
+    let dir = (0..3).map(|k| LIGHT_DIR[k] * LIGHT_DIR[k]).sum::<f32>().sqrt();
+    let ndl = side * (0..3).map(|k| normal[k] * LIGHT_DIR[k]).sum::<f32>() / (len * dir);
+    let f = 0.84 + 0.28 * ndl;   // 0.56 facing away .. 1.12 facing the light
+    let mut out = colour;
+    for c in 0..3 { out[c] = (colour[c] as f32 * f + 0.5).min(255.0) as u8; }
+    out
 }
 
 pub fn raw_vert(b: &[u8]) -> RawVert {
@@ -133,6 +152,8 @@ pub const TEX_MAX: usize = 128;
 
 #[derive(Default, Debug, Clone)]
 pub struct Stats {
+    pub vis_cells: usize,
+    pub vis_bytes: usize,
     pub prop_models: usize,
     pub prop_instances: usize,
     pub prop_tris: usize,
@@ -439,7 +460,7 @@ fn lightmap_factor(top: &[u8], uv: [f32; 2]) -> Option<[f32; 3]> {
 
 /// `keep`: optional per-triangle mask indexed by global triangle number (surface.base_index / 3 + k); false = culled offline (vis.rs).
 /// `light`: optional baked occlusion factor per vertex (position, normal) -> [0, 1], multiplied into the vertex tint (vis::LightBaker).
-pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter, keep: Option<&[bool]>, light: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32>, use_lightmap: bool, props: &crate::props::Props, min_tri_area: f32) -> Stats {
+pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter, keep: Option<&[bool]>, light: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32>, use_lightmap: bool, props: &crate::props::Props, min_tri_area: f32, floors: &[[f32; 3]], smooth: bool) -> Stats {
     let mut light_cache: HashMap<([u32; 3], [u32; 3]), f32> = HashMap::new();
     let lm_tops: Vec<Option<Vec<u8>>> = (0..w.lightmaps.len()).map(|i| lightmap_top(w, i)).collect();
     let mut st = Stats::default();
@@ -534,7 +555,8 @@ pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter,
                         if let Some(f) = lightmap_factor(top, v.lm_uv) { for c in 0..3 { v.color[c] = (v.color[c] as f32 * f[c] + 0.5) as u8; } continue; }
                     }
                     let key = ([v.pos[0].to_bits(), v.pos[1].to_bits(), v.pos[2].to_bits()], [v.normal[0].to_bits(), v.normal[1].to_bits(), v.normal[2].to_bits()]);
-                    let f = *light_cache.entry(key).or_insert_with(|| lf(v.pos, v.normal));
+                    // the baker wants the outward direction; unpack_normal gives the opposite one
+                    let f = *light_cache.entry(key).or_insert_with(|| lf(v.pos, v.normal.map(|c| -c)));
                     for c in 0..3 { v.color[c] = (v.color[c] as f32 * f + 0.5) as u8; }
                 }
             }
@@ -553,6 +575,10 @@ pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter,
             let vl = (vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2]).sqrt();
             let flip = dot < 0.0;
             if dot.abs() < 0.05 * gl * vl { st.tris_unsure += 1; } else if flip { st.tris_flipped += 1; }
+            if smooth {
+                let face = if flip && dot.abs() >= 0.05 * gl * vl { gn.map(|c| -c) } else { gn };
+                for v in vs.iter_mut() { v.color = smooth_light(v.color, v.normal, face); }
+            }
             let mut ids = [0u16; 3];
             for k in 0..3 {
                 let uv = if vs[k].uv[0].is_finite() && vs[k].uv[1].is_finite() { vs[k].uv } else { [0.0, 0.0] };
@@ -588,7 +614,9 @@ pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter,
                 let mut ids = [0u16; 3];
                 for k in 0..3 {
                     let uv = if v[k].1.iter().all(|c| c.is_finite()) { v[k].1 } else { [0.0, 0.0] };
-                    let colour = [PROP_TINT, PROP_TINT, PROP_TINT, 255];
+                    let mut colour = [PROP_TINT, PROP_TINT, PROP_TINT, 255];
+                    // model space: a placement's turn is not taken into account (one mesh serves every placement)
+                    if smooth { colour = smooth_light(colour, v[k].2, if dot < 0.0 { gn.map(|c| -c) } else { gn }); }
                     let key = (v[k].0.map(f32::to_bits), uv.map(f32::to_bits), colour);
                     ids[k] = *b.lookup.entry(key).or_insert_with(|| { b.verts.push((v[k].0, uv, colour)); (b.verts.len() - 1) as u16 });
                 }
@@ -732,6 +760,16 @@ pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter,
     for v in [RMS_VERSION, st.batches as u32, first_vert, first_idx, order.len() as u32, texdata.len() as u32] { info.u32(v); }
     for k in 0..3 { info.f32(wmin[k]); }
     for k in 0..3 { info.f32(wmax[k]); }
+    // Precalculated occlusion, from the geometry just written (pvs.rs). Without floor positions there is none.
+    let vis = if floors.is_empty() { None } else {
+        let has_props = !props.instances.is_empty();
+        let scene = crate::pvs::Scene::from_sections(&w_mat.0, &w_bat.0, &w_vert.0, &w_idx.0, has_props.then_some(&w_prop.0[..]), has_props.then_some(&w_inst.0[..]));
+        let cells = crate::pvs::compute(&scene, floors);
+        let bytes = crate::pvs::encode(&scene, &cells);
+        st.vis_cells = cells.cells.iter().filter(|c| c.is_some()).count();
+        st.vis_bytes = bytes.len();
+        Some(bytes)
+    };
     pack.add("rms/info", K_RMS_INFO, info.0);
     pack.add("rms/materials", K_RMS_ARRAY, w_mat.0);
     pack.add("rms/batches", K_RMS_ARRAY, w_bat.0);
@@ -742,6 +780,7 @@ pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter,
         pack.add("rms/props", K_RMS_ARRAY, w_prop.0);
         pack.add("rms/inst", K_RMS_ARRAY, w_inst.0);
     }
+    if let Some(v) = vis { pack.add("rms/vis", K_RMS_ARRAY, v); }
     pack.add("rms/texdata", K_RMS_ARRAY, texdata);   // last: the client frees it after the VRAM upload (the pack buffer ends here)
     st
 }
@@ -804,6 +843,11 @@ pub fn validate(p: &PakReader) -> Result<Report, String> {
         for i in 0..inst.len() / INST_STRIDE {
             if rd_u16(inst, i * INST_STRIDE + 30) as usize >= n_props { return Err(format!("instance {i}: model out of range")); }
         }
+    }
+    if let Some(vis) = p.get("rms/vis") {
+        let n_world = p.get("rms/props").filter(|p| !p.is_empty()).map_or(nb, |p| rd_u32(p, 0) as usize);
+        let n_items = n_world + p.get("rms/inst").map_or(0, |i| i.len() / INST_STRIDE);
+        crate::pvs::check(vis, n_items)?;
     }
     Ok(Report { batches: nb, verts: nv, tris: ni / 3, materials: nm, textured })
 }
@@ -868,6 +912,15 @@ pub fn probe_lightmaps(w: &GfxWorld) -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn smooth_light_is_brighter_towards_the_light_whatever_the_stored_sign() {
+        let up_face = [0.0, 0.0, -1.0];   // the pack winding of a floor: into the ground
+        let (floor, ceiling) = (super::smooth_light([200, 200, 200, 255], [0.0, 0.0, 0.5], up_face), super::smooth_light([200, 200, 200, 255], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]));
+        assert!(floor[0] > ceiling[0]);
+        assert_eq!(floor, super::smooth_light([200, 200, 200, 255], [0.0, 0.0, -0.5], up_face));
+        assert_eq!(floor[3], 255);
+    }
+
     use super::*;
 
     /// Builds a tiny pack by hand so the validator can be tested without the install.
@@ -979,7 +1032,7 @@ mod tests {
         let w = world.unwrap();
         let vfs = assets::vfs::Vfs::open_stock(&root, 0).unwrap();
         let mut pack = PakWriter::new();
-        let st = build(&w, Some(&vfs), &mut pack, None, None, false, &Default::default(), MIN_TRI_AREA);
+        let st = build(&w, Some(&vfs), &mut pack, None, None, false, &Default::default(), MIN_TRI_AREA, &[], false);
         let bytes = pack.finish();
         let rep = validate(&PakReader::open(&bytes).unwrap()).unwrap();
         assert_eq!(st.tris_in + st.tris_two_sided, st.tris_out + st.tris_sky + st.tris_degenerate + st.tris_tiny + st.tris_duplicate + st.tris_behind);
@@ -989,7 +1042,7 @@ mod tests {
         assert!(st.max_quant_err < 0.25, "position quantisation error {}", st.max_quant_err);
         assert!(st.max_uv_err_texels < 1.0, "uv quantisation error {} texels", st.max_uv_err_texels);
         let mut pack2 = PakWriter::new();
-        build(&w, Some(&vfs), &mut pack2, None, None, false, &Default::default(), MIN_TRI_AREA);
+        build(&w, Some(&vfs), &mut pack2, None, None, false, &Default::default(), MIN_TRI_AREA, &[], false);
         assert_eq!(bytes, pack2.finish(), "export is not deterministic");
     }
 }

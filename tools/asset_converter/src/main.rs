@@ -10,6 +10,7 @@ mod pak;
 mod players;
 mod occlude;
 mod props;
+mod pvs;
 mod render;
 mod setup;
 mod sounds;
@@ -545,7 +546,9 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
     };
     let t_bake = std::time::Instant::now();
     let light_fn = baker.as_ref().map(|b| move |p: [f32; 3], n: [f32; 3]| b.factor(p, n));
-    let st = render::build(&w, Some(&vfs), &mut pack, keep.as_deref(), light_fn.as_ref().map(|f| f as &dyn Fn([f32; 3], [f32; 3]) -> f32), args.iter().any(|a| a == "--lightmap"), &props, render::min_tri_area_for(&map));
+    // Precalculated occlusion needs to know where players can stand (--no-occlusion writes none; it takes the longest).
+    let floors = if args.iter().any(|a| a == "--no-occlusion") { Vec::new() } else { playable_floors(args)? };
+    let st = render::build(&w, Some(&vfs), &mut pack, keep.as_deref(), light_fn.as_ref().map(|f| f as &dyn Fn([f32; 3], [f32; 3]) -> f32), args.iter().any(|a| a == "--lightmap"), &props, render::min_tri_area_for(&map), &floors, !args.iter().any(|a| a == "--no-smooth-light"));
     println!("build incl. light bake: {:.1} s", t_bake.elapsed().as_secs_f32());
     let bytes = pack.finish();
     if let Some(dir) = out.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
@@ -556,6 +559,31 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
     let r = render::validate(&p)?;
     println!("validate: OK ({} batches, {} verts, {} tris, {} materials, {} textured)", r.batches, r.verts, r.tris, r.materials, r.textured);
     Ok(())
+}
+
+/// `pvs --map X --rnd FILE`: how much precalculated occlusion would hide on a converted map (nothing is written).
+fn pvs_cmd(args: &[String]) -> Result<(), String> {
+    let path = arg(args, "--rnd").ok_or("pvs needs --rnd <file.rnd>")?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let scene = pvs::Scene::from_pack(&pak::PakReader::open(&bytes)?)?;
+    let floors = playable_floors(args)?;
+    let t = std::time::Instant::now();
+    let cells = pvs::compute(&scene, &floors);
+    let secs = t.elapsed().as_secs_f32();
+    let m = pvs::measure(&scene, &cells, &floors, 300);
+    println!("pvs {}: {} cells in {secs:.0} s, about {} KiB; hidden in view: {:.0}% of world triangles ({:.0}% in the heaviest views), {:.0}% of batches, {:.0}% of props",
+        path, m.cells, m.bytes / 1024, m.tris_hidden * 100.0, m.heavy_tris_hidden * 100.0, m.batches_hidden * 100.0, m.props_hidden * 100.0);
+    println!("pvs check: {} of {} unsampled positions would miss something, {:.2} items a position on average", m.probes_wrong, m.probes, m.missed_per_probe);
+    Ok(())
+}
+
+/// Where players can stand: the flood fill from the spawns.
+fn playable_floors(args: &[String]) -> Result<Vec<[f32; 3]>, String> {
+    let cm = load_clipmap(args)?;
+    let spawns: Vec<[f32; 3]> = cm.map_ents.as_ref().map(|me| clp::parse_spawns(&me.entity_string)).unwrap_or_default().iter().map(|s| s.origin).collect();
+    let world = sim::cm::CollisionWorld::new(cm.clone());
+    let grid = 16.0;
+    Ok(vis::reachable(&world, &spawns, grid).iter().map(|n| [n.0 as f32 * grid, n.1 as f32 * grid, n.2]).collect())
 }
 
 fn validate_file(path: &std::path::Path) -> Result<(), String> {
@@ -583,6 +611,7 @@ fn main() {
         Some("validate") => args.get(1).map(|p| validate_file(std::path::Path::new(p))).unwrap_or_else(|| usage()),
         Some("survey") => load_world(&args[1..]).map(|w| print!("{}", render::survey(&w))),
         Some("render") => render_cmd(&args[1..]),
+        Some("pvs") => pvs_cmd(&args[1..]),
         Some("probe-lm") => load_world(&args[1..]).map(|w| print!("{}", render::probe_lightmaps(&w))),
         Some("sky") => sky_cmd(&args[1..]),
         Some("golden") => golden_cmd(&args[1..]),
