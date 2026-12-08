@@ -114,10 +114,18 @@ int profile_kill(Profile *p, ProfileMatch *m, int by_me, int of_me, int headshot
 
 int profile_stock_class(int c, int k) { return c >= 0 && c < PROFILE_CLASSES && k >= 0 && k < 8 ? classes[c][k] : 0; }
 
+void profile_default_controls(Profile *p)
+{
+    p->sensitivity = p->sensitivity_v = p->sensitivity_ads = 5;
+    p->deadzone_move = p->deadzone_look = 18;
+    p->invert = p->look_curve = p->southpaw = p->button_layout = p->aim_toggle = p->sprint_toggle = 0;
+    p->vibration = 1;
+}
+
 void profile_defaults(Profile *p)
 {
     memset(p, 0, sizeof *p);
-    p->sensitivity = 5;
+    profile_default_controls(p);
     p->volume = 10;
     p->class_choice = 5;
     profile_set_name(p, "CoD4PS2");
@@ -135,6 +143,16 @@ static const struct { const char *name; size_t at; int lo, hi; } OPTIONS[] = {
     { "overlay", offsetof(Profile, overlay), 0, 1 },
     { "class", offsetof(Profile, class_choice), 0, 9 },
     { "unlockall", offsetof(Profile, unlock_all), 0, 1 },
+    { "sensitivity_v", offsetof(Profile, sensitivity_v), 1, 10 },
+    { "sensitivity_ads", offsetof(Profile, sensitivity_ads), 1, 10 },
+    { "deadzone_move", offsetof(Profile, deadzone_move), 0, 40 },
+    { "deadzone_look", offsetof(Profile, deadzone_look), 0, 40 },
+    { "look_curve", offsetof(Profile, look_curve), 0, 2 },
+    { "southpaw", offsetof(Profile, southpaw), 0, 1 },
+    { "buttons", offsetof(Profile, button_layout), 0, 3 },
+    { "aim_toggle", offsetof(Profile, aim_toggle), 0, 1 },
+    { "sprint_toggle", offsetof(Profile, sprint_toggle), 0, 1 },
+    { "vibration", offsetof(Profile, vibration), 0, 1 },
 };
 #define N_OPTIONS (sizeof OPTIONS / sizeof OPTIONS[0])
 
@@ -143,6 +161,7 @@ static int *option(const Profile *p, unsigned k) { return (int *)((char *)p + OP
 void profile_parse(Profile *p, const char *text, size_t len)
 {
     size_t i = 0;
+    int has_sensitivity = 0, has_vertical = 0;
     while (i < len) {
         char line[48];
         size_t n = 0;
@@ -168,7 +187,10 @@ void profile_parse(Profile *p, const char *text, size_t len)
         }
         for (unsigned k = 0; k < N_OPTIONS; k++)
             if (strcmp(line, OPTIONS[k].name) == 0 && v >= OPTIONS[k].lo && v <= OPTIONS[k].hi) *option(p, k) = (int)v;
+        if (strcmp(line, "sensitivity") == 0) has_sensitivity = 1;
+        if (strcmp(line, "sensitivity_v") == 0) has_vertical = 1;
     }
+    if (has_sensitivity && !has_vertical) p->sensitivity_v = p->sensitivity;   /* an older profile: one number for both */
 }
 
 size_t profile_write(const Profile *p, char *out, size_t cap)

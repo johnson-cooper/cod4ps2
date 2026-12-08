@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "core/controls.h"
 #include "network/master_parse.h"
 #include "ui/profile.h"
 
@@ -92,6 +93,58 @@ int main(void)
         if (commands > 100) break;
     }
     CHECK(at == p.n && commands > 1);
+
+    {   /* the control settings are kept, and an older profile's one sensitivity serves both ways */
+        Profile a, b;
+        char kept[6144];
+        profile_defaults(&a);
+        CHECK(a.deadzone_move == 18 && a.deadzone_look == 18 && a.sensitivity_v == 5 && a.vibration == 1);
+        a.deadzone_move = 4; a.deadzone_look = 30; a.sensitivity_v = 2; a.sensitivity_ads = 9; a.button_layout = 3; a.aim_toggle = 1; a.vibration = 0;
+        const size_t len2 = profile_write(&a, kept, sizeof kept);
+        profile_defaults(&b);
+        profile_parse(&b, kept, len2);
+        CHECK(b.deadzone_move == 4 && b.deadzone_look == 30 && b.sensitivity_v == 2 && b.sensitivity_ads == 9 && b.button_layout == 3 && b.aim_toggle == 1 && b.vibration == 0);
+        profile_defaults(&b);
+        profile_parse(&b, "sensitivity 8\ndeadzone_move 90\n", 31);
+        CHECK(b.sensitivity == 8 && b.sensitivity_v == 8 && b.deadzone_move == 18);
+
+        float sx, sy;
+        controls_stick(0.1f, 0.0f, 18, CURVE_LINEAR, &sx, &sy);
+        CHECK(sx == 0.0f && sy == 0.0f);
+        controls_stick(1.0f, 0.0f, 18, CURVE_PRECISE, &sx, &sy);
+        CHECK(sx > 0.999f && sx < 1.001f);
+        controls_stick(0.59f, 0.0f, 18, CURVE_LINEAR, &sx, &sy);
+        CHECK(sx > 0.49f && sx < 0.51f);
+        controls_stick(0.59f, 0.0f, 18, CURVE_PRECISE, &sx, &sy);
+        CHECK(sx > 0.24f && sx < 0.26f);
+        controls_stick(0.0f, 0.0f, 0, CURVE_LINEAR, &sx, &sy);
+        CHECK(sx == 0.0f && sy == 0.0f);
+        for (int layout = 0; layout < LAYOUT_COUNT; layout++)
+            for (unsigned bit = 0; bit < 16; bit++)
+                CHECK(controls_buttons(layout, controls_buttons(layout, (uint16_t)(1u << bit))) == (uint16_t)(1u << bit));
+        CHECK(controls_buttons(LAYOUT_SWAPPED_TRIGGERS, PB_R1 | PB_L2) == (PB_R2 | PB_L1));
+
+        ControlState c;
+        PadState pad;
+        memset(&c, 0, sizeof c);
+        profile_defaults(&a);
+        a.aim_toggle = a.sprint_toggle = 1;
+#define FRAME(held, went, forward, server) (memset(&pad, 0, sizeof pad), pad.analog = 1, pad.down = (held), pad.pressed = (went), pad.ly = (forward), controls_apply(&c, &a, &pad, 1, 0, (server)))
+        FRAME(PB_L2, PB_L2, 0.0f, 0); CHECK(pad.down & PB_L2);
+        FRAME(0, 0, 0.0f, 0); CHECK(pad.down & PB_L2);
+        FRAME(PB_L2, PB_L2, 0.0f, 0); CHECK(!(pad.down & PB_L2) && !(pad.pressed & PB_L2));
+        FRAME(PB_L3, PB_L3, 1.0f, 0); CHECK(pad.down & PB_L3);
+        FRAME(0, 0, 1.0f, 1); CHECK(pad.down & PB_L3);
+        FRAME(0, 0, 1.0f, 0); CHECK(!(pad.down & PB_L3));   /* the server stopped the run */
+        FRAME(PB_L3, PB_L3, 1.0f, 0);
+        FRAME(0, 0, 0.0f, 1); CHECK(!(pad.down & PB_L3));   /* the stick was let go */
+        FRAME(PB_L3, PB_L3, 1.0f, 0);
+        FRAME(PB_R2, PB_R2, 1.0f, 1); CHECK(!(pad.down & PB_L3));   /* firing */
+        FRAME(PB_L2, PB_L2, 1.0f, 0);
+        controls_apply(&c, &a, &pad, 0, 0, 0);
+        CHECK(!c.aiming && !c.sprinting);
+#undef FRAME
+    }
 
     printf("master/profile: %s\nRESULT: %s\n", fails ? "FAIL" : "PASS", fails ? "FAIL" : "PASS");
     return fails != 0;

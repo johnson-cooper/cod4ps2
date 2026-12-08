@@ -4,7 +4,6 @@
 #include <kernel.h>
 #include <loadfile.h>
 #include <libpad.h>
-#include <math.h>
 #include <sifrpc.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,20 +40,22 @@ int pad_init(int have_modules)
     return 1;
 }
 
-/* One stick: a radial dead zone (a square one snaps small diagonal motion onto an axis), rescaled so the output still reaches 1.0 at
- * full deflection, and clamped to the unit circle because a real stick's corners read past 1. Raw 0..255 with 127.5 as centre. */
-static void shape2(int rx, int ry, float deadzone, float *ox, float *oy)
+static int g_motors;             /* the pad's vibration motors are set up */
+static int g_small, g_big;       /* what they were last told */
+
+void pad_rumble(int small, int big)
 {
-    const float vx = ((float)rx - 127.5f) / 127.5f, vy = ((float)ry - 127.5f) / 127.5f;
-    float m = sqrtf(vx * vx + vy * vy);
-    if (m <= deadzone) { *ox = 0.0f; *oy = 0.0f; return; }
-    if (m > 1.0f) { *ox = vx / m; *oy = vy / m; return; }
-    const float k = (m - deadzone) / (1.0f - deadzone) / m;
-    *ox = vx * k;
-    *oy = vy * k;
+    small = small != 0;
+    big = big < 0 ? 0 : big > 255 ? 255 : big;
+    if (!g_ready || !g_motors || (small == g_small && big == g_big) || padGetState(0, 0) != PAD_STATE_STABLE) return;
+    char act[6] = { (char)small, (char)big, 0, 0, 0, 0 };
+    if (padSetActDirect(0, 0, act)) { g_small = small; g_big = big; }
 }
 
-void pad_poll(PadState *out, float deadzone)
+/* A raw stick byte as -1..1, with 127.5 as centre. */
+static float axis(int v) { return ((float)v - 127.5f) / 127.5f; }
+
+void pad_poll(PadState *out)
 {
     memset(out, 0, sizeof *out);
     if (!g_ready)
@@ -62,6 +63,7 @@ void pad_poll(PadState *out, float deadzone)
 
     int state = padGetState(0, 0);
     { static int last_state = -1; if (state != last_state) { last_state = state; printf("pad: state %d\n", state); } }
+    if (state == PAD_STATE_DISCONN) g_motors = 0;   /* the next pad is set up afresh */
     if (state != PAD_STATE_STABLE && state != PAD_STATE_FINDCTP1)
         return;
 
@@ -77,6 +79,10 @@ void pad_poll(PadState *out, float deadzone)
         padSetMainMode(0, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
     }
     out->analog = (mode == PAD_TYPE_DUALSHOCK);
+    if (out->analog && !g_motors && state == PAD_STATE_STABLE && padInfoAct(0, 0, -1, 0) > 0) {
+        static char align[6] = { 0, 1, (char)0xff, (char)0xff, (char)0xff, (char)0xff };   /* small motor, big motor */
+        if (padSetActAlign(0, 0, align)) { g_motors = 1; g_small = g_big = 0; printf("pad: vibration ready\n"); }
+    }
 
     uint16_t raw = (uint16_t)~pb.btns;   /* libpad reports 0 = pressed */
     uint16_t b = 0;
@@ -102,10 +108,10 @@ void pad_poll(PadState *out, float deadzone)
     g_prev = b;
 
     if (out->analog) {
-        shape2(pb.ljoy_h, pb.ljoy_v, deadzone, &out->lx, &out->ly);
-        out->ly = -out->ly;
-        shape2(pb.rjoy_h, pb.rjoy_v, deadzone, &out->rx, &out->ry);
-        out->ry = -out->ry;
+        out->lx = axis(pb.ljoy_h);
+        out->ly = -axis(pb.ljoy_v);
+        out->rx = axis(pb.rjoy_h);
+        out->ry = -axis(pb.rjoy_v);
     } else {   /* a digital pad: the D-pad stands in for the left stick (no look control without a right stick) */
         out->lx = (float)((b & PB_RIGHT) != 0) - (float)((b & PB_LEFT) != 0);
         out->ly = (float)((b & PB_UP) != 0) - (float)((b & PB_DOWN) != 0);

@@ -9,7 +9,7 @@ in C for the PS2's own hardware. It joins a CoD4x server over the network adapte
 
 ## Status
 
-Early, playable, and rough in places. Version 0.0.2 is a public preview.
+Early, playable, and rough in places. Version 0.0.3 is a public preview.
 
 | Where | State |
 |---|---|
@@ -98,6 +98,15 @@ without authentication lets unofficial clients in, so consider who can reach it.
 | L3 / R3 | Sprint and hold breath / knife |
 | D-pad | Equipment and night vision |
 | Select / Start | Scoreboard / menu |
+
+The **Controls** menu (main menu and pause menu) changes:
+
+- Look sensitivity: left/right, up/down and while aiming, each 1 to 10
+- Inverted look and the look response (linear, smooth or precise)
+- Dead zone of the move and look sticks, 0 to 40%, with a live readout of the sticks to set them by
+- Southpaw sticks, and four button layouts: default, tactical, bumper jumper and swapped triggers
+- Hold or toggle for aiming and for sprinting
+- Vibration on or off
 
 ## Building from source
 

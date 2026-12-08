@@ -445,3 +445,13 @@ Both reported by the user playing on a real PS2. Both fixes were then confirmed 
 - No scoreboard at match end: it was drawn only while the player was alive, and the server's intermission state has no health. It is now drawn through the intermission and asks the server for scores every 2 seconds; Select also works while dead. Checked in PCSX2 against a local CoD4x 21.3 server (free-for-all, one player).
 - About a second of freeze when switching weapons or to the grenade launcher: the weapon mesh (up to 577 KB), camouflage patch and two sounds were read from the drive on the game loop. A background thread now reads them in 32 KiB pieces. In PCSX2, with a delay added to each piece to imitate a slow drive, the longest frame across switches was 17-34 ms. Real USB timing was not measured.
 - What remains: the new weapon is not drawn, and its fire and reload sounds are silent, until its files have arrived, which should take about as long as the freeze did. The 4 KB HUD weapon picture is still read on the game loop.
+
+## 2026-12-08: control settings
+
+The CONTROLS menu now holds the settings (sensitivity per axis and while aiming, inverted look, look response, a dead zone per stick, southpaw, four button layouts, hold or toggle for aim and sprint, vibration). Sensitivity and inverted look moved there from OPTIONS; an older profile's one sensitivity is used for both axes.
+
+- Checked: desktop tests of the dead zone, curve, layouts, toggles and saved settings; in PCSX2 the two new screens, a changed dead zone, and one tap raising and holding the sights in a CoD4x match.
+- Afterwards reported working on hardware (maintainer's report, PS2 Slim; which individual settings were tried is not recorded).
+- The emulator could not judge stick feel, dead zones on a worn pad or vibration, and sprint toggle, southpaw and the button layouts were not tried in a match there.
+- Vibration covers your own shots, hits taken and the knife; not nearby explosions.
+- No aim assist.

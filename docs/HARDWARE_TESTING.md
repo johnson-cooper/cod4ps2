@@ -6,6 +6,7 @@ Only what is recorded below has been seen on a console. Nothing else in this rep
 |---|---|---|---|---|---|
 | 2026-12-07 | PS2 Slim (SCPH number not recorded) | removable storage (device not recorded) | v0.0.1 | not recorded | boots, joins a CoD4x server over Ethernet, world draws correctly (maintainer's report: "everything works") |
 | 2026-12-08 | PS2 Slim (SCPH number not recorded) | not recorded | v0.0.2 changes (before the version number was bumped) | not recorded | on a CoD4x server: grenade, launcher and knife changes, end-of-match scoreboard and weapon switching without the freeze (maintainer's report: "everything works") |
+| 2026-12-08 | PS2 Slim (SCPH number not recorded) | not recorded | v0.0.3 changes (before the version number was bumped) | not recorded | control settings (maintainer's report: "everything works"; which individual settings were tried is not recorded) |
 
 ## How to test the current build
 

@@ -16,6 +16,7 @@ targets:
       - src/sim/pm_stand.c
       - src/renderer/rms.c
       - src/core/crc32.c
+      - src/core/controls.c
       - src/network/netchan.c
       - src/network/oob.c
       - src/network/conn.c

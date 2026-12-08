@@ -11,6 +11,7 @@
 #include "collision/clp.h"
 #include "filesystem/fs.h"
 #include "filesystem/loader.h"
+#include "core/controls.h"
 #include "filesystem/pak.h"
 #include "memory/arena.h"
 #include "platform/gfx.h"
@@ -461,6 +462,28 @@ static ViewClock g_clock;
 
 static void note_snapshot(const Session *s, uint32_t now) { clock_snapshot(&g_clock, s->snap_time, s->snap_time - s->prev_snap_time, now); }
 
+/* Vibration: until when each motor runs. A shot buzzes the small one, a hit or a knife swing thumps the big one. */
+static uint32_t g_buzz_until, g_thump_until;
+static void rumble(uint32_t now, uint32_t buzz_ms, uint32_t thump_ms)
+{
+    if (buzz_ms) g_buzz_until = now + buzz_ms;
+    if (thump_ms) g_thump_until = now + thump_ms;
+}
+
+static void rumble_update(const Session *s, uint32_t now, int on)
+{
+    static uint32_t seen_damage;
+    static int primed;
+    if (!s->snaps_ok) primed = 0;
+    else if (!primed) { primed = 1; seen_damage = s->damage_event; }
+    else if (s->damage_event != seen_damage) {
+        seen_damage = s->damage_event;
+        if (s->damage_count) rumble(now, 0u, 260u);
+    }
+    const int buzz = on && (int32_t)(g_buzz_until - now) > 0, thump = on && (int32_t)(g_thump_until - now) > 0;
+    pad_rumble(buzz, thump ? 200 : 0);
+}
+
 /* The hitmarker and a red marker at the screen edge on the side a hit came from. */
 static void hits_draw(GSGLOBAL *gs, const Session *s, float view_yaw, uint32_t now)
 {
@@ -738,7 +761,7 @@ int main(int argc, char **argv)
         os.fps = os.ms_avg > 0.0f ? 1000.0f / os.ms_avg : 0.0f;
 
         /* Input is polled once per rendered frame; simulation steps at a fixed rate. */
-        pad_poll(&pad, 0.18f);
+        pad_poll(&pad);
         {
             static unsigned upload_again;
             if ((pad.pressed & PB_START) && !menu_active() && conn_started) { menu_open_pause(); pad.pressed = 0; }
@@ -795,6 +818,11 @@ int main(int argc, char **argv)
                 pad.down = pad.pressed = 0;
                 pad.lx = pad.ly = pad.rx = pad.ry = 0.0f;
             }
+        }
+        {   /* the player's control settings: from here on the pad says what the game is to do */
+            static ControlState controls;
+            controls_apply(&controls, &g_profile, &pad, conn_started && !menu_active() && sess.health > 0,
+                           g_aim > 0.9f && g_aim_fov < 40.0f, (sess.pm_flags & (1u << 15)) != 0);
         }
         if (pad.pressed & PB_TRIANGLE) g_sw_req = 1;   /* latched: the usercmd rate is lower than the frame rate */
         g_tapped |= pad.pressed & (PB_R1 | PB_R2 | PB_R3 | PB_L1);
@@ -1042,9 +1070,9 @@ int main(int argc, char **argv)
                 /* zoomed views turn proportionally slower, so a scope can still be placed on a target */
                 float turn = tanf(g_aim_fov * 0.0087266463f) / tanf(65.0f * 0.0087266463f);
                 if (g_shock_kind == 2 && shock_left(net_ms)) turn *= 0.35f;   /* concussed: the view drags */
-                turn *= 0.4f + 0.12f * (float)g_profile.sensitivity;   /* options: 5 is the stock rate */
-                aim_yaw -= pad.rx * 180.0f * turn * dt;
-                aim_pitch += pad.ry * (g_profile.invert ? -120.0f : 120.0f) * turn * dt;
+                turn *= 1.0f + (0.4f + 0.12f * (float)g_profile.sensitivity_ads - 1.0f) * g_aim;   /* settings: 5 is the stock rate */
+                aim_yaw -= pad.rx * 180.0f * turn * (0.4f + 0.12f * (float)g_profile.sensitivity) * dt;
+                aim_pitch += pad.ry * (g_profile.invert ? -120.0f : 120.0f) * turn * (0.4f + 0.12f * (float)g_profile.sensitivity_v) * dt;
                 if (aim_pitch > 80.0f) aim_pitch = 80.0f;
                 if (aim_pitch < -80.0f) aim_pitch = -80.0f;
             }
@@ -1282,7 +1310,7 @@ int main(int argc, char **argv)
                 /* a shot is a drop in the held weapon's clip; weapon states 1-4 are raise/drop, 7-11 reloading, 22-24 sprinting */
                 const unsigned ci = g_wt_ok ? g_wt_clip[w] : 128u;
                 const int32_t clip = ci < 128u ? sess.inv_clip[ci] : 0;
-                if (w == last_weapon && clip < last_clip) { kick = 1.0f; audio_fire(); }
+                if (w == last_weapon && clip < last_clip) { kick = 1.0f; audio_fire(); rumble(net_ms, 70u, 0u); }
                 last_clip = clip;
                 const unsigned ws = (unsigned)sess.weapon_state;
                 static uint32_t reload_from;
@@ -1303,7 +1331,7 @@ int main(int argc, char **argv)
                 static uint32_t swing_from;   /* weapon states 12-14: a knife swing */
                 static int was_melee;
                 const int melee = ws >= 12u && ws <= 14u;
-                if (melee && !was_melee) swing_from = net_ms ? net_ms : 1u;
+                if (melee && !was_melee) { swing_from = net_ms ? net_ms : 1u; rumble(net_ms, 0u, 140u); }
                 was_melee = melee;
                 float swing = -1.0f;
                 if (swing_from && net_ms - swing_from < SWING_MS) swing = (float)(net_ms - swing_from) / (float)SWING_MS;
@@ -1325,6 +1353,7 @@ int main(int argc, char **argv)
             }
             last_weapon = w;
         }
+        rumble_update(&sess, net_ms, g_profile.vibration && in_game && !menu_active());
         if (net_drive && map_ok) {
             if (sess.weap_flags & 0x40u) fx_wash(gs, 20, 140, 30, 48);   /* night vision worn */
             const uint32_t left = shock_left(net_ms);

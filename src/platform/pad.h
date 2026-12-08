@@ -16,13 +16,15 @@ enum {
 typedef struct {
     uint16_t down;      /* currently held */
     uint16_t pressed;   /* went down this poll */
-    float lx, ly, rx, ry;   /* -1..1 after deadzone and rescale; +y = stick pushed up/forward */
+    float lx, ly, rx, ry;   /* -1..1, +y = stick pushed up/forward; raw from pad_poll, shaped by controls_apply */
     int connected;      /* a pad answered and is stable */
     int analog;         /* analog mode active */
 } PadState;
 
 /* Opens port 0 slot 0, loading the BIOS pad modules unless SIO2MAN and PADMAN are loaded already. 1 on success. */
 int pad_init(int have_modules);
-void pad_poll(PadState *out, float deadzone);
+void pad_poll(PadState *out);
+/* The vibration motors: the small one is on or off, the big one 0..255. Does nothing on a pad without them. */
+void pad_rumble(int small, int big);
 
 #endif

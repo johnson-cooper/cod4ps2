@@ -161,3 +161,7 @@ Done: the browser lists servers joined before instead of the CoD4x master list (
 ## End-of-match scoreboard and background weapon loading (2026-12-08)
 
 Done: the scoreboard shows during the intermission; weapon meshes and sounds load on their own thread. Checked in PCSX2, then confirmed on hardware by the maintainer (see KNOWN_ISSUES.md).
+
+## Control settings (2026-12-08)
+
+Done: dead zones, sensitivities, look response, stick and button layouts, aim and sprint toggles, vibration. Desktop tests and PCSX2, then reported working on hardware by the maintainer.

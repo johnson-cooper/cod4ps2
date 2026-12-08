@@ -6,6 +6,7 @@
 
 #include <gsInline.h>
 
+#include "core/controls.h"
 #include "debug/overlay.h"
 #include "platform/net_udp.h"
 #include "network/master.h"
@@ -14,7 +15,7 @@
 #include "ui/classmenu.h"
 #include "ui/progress.h"
 
-enum { S_CLOSED = 0, S_MAIN, S_PAUSE, S_SERVERS, S_CHOOSE, S_TEAM, S_CLASSES, S_EDIT, S_PICK, S_BARRACKS, S_CONTROLS, S_OPTIONS, S_NAME, S_ADDRESS, S_JOIN, S_COUNT };
+enum { S_CLOSED = 0, S_MAIN, S_PAUSE, S_SERVERS, S_CHOOSE, S_TEAM, S_CLASSES, S_EDIT, S_PICK, S_BARRACKS, S_CONTROLS, S_OPTIONS, S_NAME, S_ADDRESS, S_JOIN, S_BUTTONS, S_COUNT };
 
 #define MAX_ITEMS 64
 #define ROWS 14           /* server rows on screen */
@@ -28,6 +29,7 @@ static char g_local[32];
 static int g_screen, g_root, g_dirty, g_editing;
 static int g_cursor[S_COUNT];
 static int g_top, g_net_ready;
+static int g_rest_move, g_rest_look;   /* how far the sticks are from centre now, for setting the dead zones */
 static int g_forget = -1; /* the browser row TRIANGLE was pressed on once */
 static char g_note[64];
 static char g_join[MENU_JOIN_LINES][48];
@@ -220,6 +222,12 @@ int menu_take_dirty(void)
     return d;
 }
 
+enum { OPT_VOLUME = 0, OPT_OVERLAY, OPT_UNLOCK, OPT_NAME, OPT_COUNT };
+enum { CTL_SENS_H = 0, CTL_SENS_V, CTL_SENS_ADS, CTL_INVERT, CTL_CURVE, CTL_DZ_MOVE, CTL_DZ_LOOK, CTL_STICKS, CTL_BUTTONS,
+       CTL_AIM, CTL_SPRINT, CTL_VIBRATION, CTL_SHOW, CTL_RESET, CTL_COUNT };
+static const char *const CURVE_NAMES[CURVE_COUNT] = { "LINEAR", "SMOOTH", "PRECISE" };
+static const char *const LAYOUT_NAMES[LAYOUT_COUNT] = { "DEFAULT", "TACTICAL", "BUMPER JUMPER", "SWAPPED TRIGGERS" };
+
 static int item_count(int screen)
 {
     switch (screen) {
@@ -230,7 +238,8 @@ static int item_count(int screen)
     case S_CLASSES: return PROFILE_CLASSES;
     case S_EDIT: return CLASS_ROWS;
     case S_PICK: return g_picks;
-    case S_OPTIONS: return 6;
+    case S_OPTIONS: return OPT_COUNT;
+    case S_CONTROLS: return CTL_COUNT;
     case S_SERVERS: return (int)browser_count();
     default: return 0;
     }
@@ -312,16 +321,36 @@ static void address_input(unsigned p, MenuResult *r)
     }
 }
 
+static int bounded(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static int cycled(int v, int step, int n) { return (v + step + n) % n; }
+
 static void option_step(int row, int step)
 {
-    if (row == 0) g_pf->sensitivity += step;
-    else if (row == 1) g_pf->invert = !g_pf->invert;
-    else if (row == 2) g_pf->volume += step;
-    else if (row == 3) g_pf->overlay = !g_pf->overlay;
-    else if (row == 4) g_pf->unlock_all = !g_pf->unlock_all;
+    if (row == OPT_VOLUME) g_pf->volume = bounded(g_pf->volume + step, 0, 10);
+    else if (row == OPT_OVERLAY) g_pf->overlay = !g_pf->overlay;
+    else if (row == OPT_UNLOCK) g_pf->unlock_all = !g_pf->unlock_all;
     else return;
-    g_pf->sensitivity = g_pf->sensitivity < 1 ? 1 : g_pf->sensitivity > 10 ? 10 : g_pf->sensitivity;
-    g_pf->volume = g_pf->volume < 0 ? 0 : g_pf->volume > 10 ? 10 : g_pf->volume;
+    g_dirty = 1;
+}
+
+static void control_step(int row, int step)
+{
+    Profile *p = g_pf;
+    switch (row) {
+    case CTL_SENS_H: p->sensitivity = bounded(p->sensitivity + step, 1, 10); break;
+    case CTL_SENS_V: p->sensitivity_v = bounded(p->sensitivity_v + step, 1, 10); break;
+    case CTL_SENS_ADS: p->sensitivity_ads = bounded(p->sensitivity_ads + step, 1, 10); break;
+    case CTL_INVERT: p->invert = !p->invert; break;
+    case CTL_CURVE: p->look_curve = cycled(p->look_curve, step, CURVE_COUNT); break;
+    case CTL_DZ_MOVE: p->deadzone_move = bounded(p->deadzone_move + 2 * step, 0, 40); break;
+    case CTL_DZ_LOOK: p->deadzone_look = bounded(p->deadzone_look + 2 * step, 0, 40); break;
+    case CTL_STICKS: p->southpaw = !p->southpaw; break;
+    case CTL_BUTTONS: p->button_layout = cycled(p->button_layout, step, LAYOUT_COUNT); break;
+    case CTL_AIM: p->aim_toggle = !p->aim_toggle; break;
+    case CTL_SPRINT: p->sprint_toggle = !p->sprint_toggle; break;
+    case CTL_VIBRATION: p->vibration = !p->vibration; break;
+    default: return;
+    }
     g_dirty = 1;
 }
 
@@ -332,6 +361,9 @@ MenuResult menu_input(const PadState *pad, int net_ready)
     g_net_ready = net_ready;
     const unsigned p = pad->pressed;
     const int s = g_screen;
+    g_rest_move = controls_deflection(pad->lx, pad->ly);
+    g_rest_look = controls_deflection(pad->rx, pad->ry);
+    if (g_pf->southpaw) { const int v = g_rest_move; g_rest_move = g_rest_look; g_rest_look = v; }
     if (s == S_NAME) { name_input(p); return r; }
     if (s == S_ADDRESS) { address_input(p, &r); return r; }
     if (s == S_JOIN) {
@@ -353,6 +385,7 @@ MenuResult menu_input(const PadState *pad, int net_ready)
     }
     if (p & (PB_UP | PB_DOWN)) g_note[0] = 0;
     if (s == S_OPTIONS && step) option_step(*cur, step);
+    if (s == S_CONTROLS && step) control_step(*cur, step);
     if (s == S_SERVERS) {
         if (p & (PB_UP | PB_DOWN | PB_LEFT | PB_RIGHT | PB_SQUARE)) g_forget = -1;
         if (p & PB_SQUARE) {
@@ -395,8 +428,13 @@ MenuResult menu_input(const PadState *pad, int net_ready)
             go(S_EDIT);
             break;
         case S_OPTIONS:
-            if (*cur == 5) { snprintf(g_name, sizeof g_name, "%s", g_pf->name); g_cursor[S_NAME] = 0; go(S_NAME); }
+            if (*cur == OPT_NAME) { snprintf(g_name, sizeof g_name, "%s", g_pf->name); g_cursor[S_NAME] = 0; go(S_NAME); }
             else option_step(*cur, 1);
+            break;
+        case S_CONTROLS:
+            if (*cur == CTL_SHOW) go(S_BUTTONS);
+            else if (*cur == CTL_RESET) { profile_default_controls(g_pf); g_dirty = 1; snprintf(g_note, sizeof g_note, "CONTROLS ARE BACK TO DEFAULT"); }
+            else control_step(*cur, 1);
             break;
         case S_SERVERS:
             if (*cur < n) { r.action = MENU_CONNECT; r.to = browser_entry((unsigned)*cur)->addr; menu_open_join(); }
@@ -407,6 +445,7 @@ MenuResult menu_input(const PadState *pad, int net_ready)
     if (p & PB_CIRCLE) {
         if (g_screen == S_PICK) go(S_EDIT);
         else if (g_screen == S_EDIT) go(S_CLASSES);
+        else if (g_screen == S_BUTTONS) go(S_CONTROLS);
         else if (g_screen == S_PAUSE) menu_close();
         else if (g_screen != S_MAIN) go(g_root);
     }
@@ -447,7 +486,7 @@ void menu_draw(GSGLOBAL *gs)
     const int s = g_screen;
     const int cur = g_cursor[s];
     fx_wash(gs, 8, 10, 6, s == S_PAUSE || g_root == S_PAUSE ? 78 : 96);
-    static const char *const titles[] = { "", "CALL OF DUTY 4", "PAUSED", "FIND GAME", "CHOOSE CLASS", "CHANGE TEAM", "CREATE A CLASS", "EDIT CLASS", "", "BARRACKS", "CONTROLS", "OPTIONS", "PLAYER NAME", "CONNECT TO IP", "JOINING SERVER" };
+    static const char *const titles[] = { "", "CALL OF DUTY 4", "PAUSED", "FIND GAME", "CHOOSE CLASS", "CHANGE TEAM", "CREATE A CLASS", "EDIT CLASS", "", "BARRACKS", "CONTROLS", "OPTIONS", "PLAYER NAME", "CONNECT TO IP", "JOINING SERVER", "BUTTONS" };
     if (s != S_CHOOSE && s != S_CLASSES && s != S_EDIT && s != S_PICK && s != S_BARRACKS) text(32, 28, 3, WHITE, titles[s]);   /* those draw their own */
     if (s == S_MAIN) text(34, 56, 1, GREEN, "MODERN WARFARE  -  PS2");
     const char *help = "X SELECT   O BACK";
@@ -472,26 +511,66 @@ void menu_draw(GSGLOBAL *gs)
         help = "O BACK";
         break;
     case S_CONTROLS: {
-        static const char *const rows[] = {
-            "LEFT STICK    MOVE", "RIGHT STICK   LOOK", "R2            FIRE", "L2            AIM DOWN SIGHTS", "R1            FRAG GRENADE",
-            "L1            SPECIAL GRENADE", "CROSS         JUMP / STAND", "CIRCLE        CROUCH, HOLD FOR PRONE", "SQUARE        RELOAD, HOLD TO USE",
-            "TRIANGLE      SWITCH WEAPON", "L3            SPRINT, HOLD BREATH", "R3            KNIFE", "D-PAD         EQUIPMENT AND NIGHT VISION",
-            "SELECT        SCOREBOARD", "START         MENU",
+        const Profile *p = g_pf;
+        char rows[CTL_COUNT][48];
+        snprintf(rows[CTL_SENS_H], sizeof rows[0], "SENSITIVITY LEFT/RIGHT   %d", p->sensitivity);
+        snprintf(rows[CTL_SENS_V], sizeof rows[0], "SENSITIVITY UP/DOWN      %d", p->sensitivity_v);
+        snprintf(rows[CTL_SENS_ADS], sizeof rows[0], "SENSITIVITY AIMING       %d", p->sensitivity_ads);
+        snprintf(rows[CTL_INVERT], sizeof rows[0], "INVERT LOOK              %s", p->invert ? "ON" : "OFF");
+        snprintf(rows[CTL_CURVE], sizeof rows[0], "LOOK RESPONSE            %s", CURVE_NAMES[p->look_curve]);
+        snprintf(rows[CTL_DZ_MOVE], sizeof rows[0], "MOVE STICK DEADZONE      %d%%", p->deadzone_move);
+        snprintf(rows[CTL_DZ_LOOK], sizeof rows[0], "LOOK STICK DEADZONE      %d%%", p->deadzone_look);
+        snprintf(rows[CTL_STICKS], sizeof rows[0], "STICKS                   %s", p->southpaw ? "SOUTHPAW" : "DEFAULT");
+        snprintf(rows[CTL_BUTTONS], sizeof rows[0], "BUTTON LAYOUT            %s", LAYOUT_NAMES[p->button_layout]);
+        snprintf(rows[CTL_AIM], sizeof rows[0], "AIM DOWN SIGHTS          %s", p->aim_toggle ? "TOGGLE" : "HOLD");
+        snprintf(rows[CTL_SPRINT], sizeof rows[0], "SPRINT                   %s", p->sprint_toggle ? "TOGGLE" : "HOLD");
+        snprintf(rows[CTL_VIBRATION], sizeof rows[0], "VIBRATION                %s", p->vibration ? "ON" : "OFF");
+        snprintf(rows[CTL_SHOW], sizeof rows[0], "SHOW BUTTONS");
+        snprintf(rows[CTL_RESET], sizeof rows[0], "RESET TO DEFAULTS");
+        for (int i = 0; i < CTL_COUNT; i++) text(40, 66 + i * 19, 1, i == cur ? GOLD : WHITE, rows[i]);
+        snprintf(line, sizeof line, "STICKS NOW: MOVE %d%%  LOOK %d%%", g_rest_move, g_rest_look);
+        text(40, 66 + CTL_COUNT * 19 + 8, 1, GREEN, line);
+        text(40, 66 + CTL_COUNT * 19 + 24, 1, GREY, "LET GO: SET A DEADZONE ABOVE ITS NUMBER");
+        help = cur == CTL_SHOW || cur == CTL_RESET ? "X SELECT   O BACK" : "LEFT/RIGHT CHANGE   O BACK";
+        break;
+    }
+    case S_BUTTONS: {
+        static const struct { uint16_t bit; const char *button; } keys[] = {
+            { PB_R2, "R2" }, { PB_L2, "L2" }, { PB_R1, "R1" }, { PB_L1, "L1" }, { PB_CROSS, "CROSS" }, { PB_CIRCLE, "CIRCLE" },
+            { PB_SQUARE, "SQUARE" }, { PB_TRIANGLE, "TRIANGLE" }, { PB_L3, "L3" }, { PB_R3, "R3" },
         };
-        for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) text(40, 74 + (int)i * 20, 1, WHITE, rows[i]);
+        static const struct { uint16_t bit; const char *does; } actions[] = {
+            { PB_R2, "FIRE" }, { PB_L2, "AIM DOWN SIGHTS" }, { PB_R1, "FRAG GRENADE" }, { PB_L1, "SPECIAL GRENADE" },
+            { PB_CROSS, "JUMP / STAND" }, { PB_CIRCLE, "CROUCH, HOLD FOR PRONE" }, { PB_SQUARE, "RELOAD, HOLD TO USE" },
+            { PB_TRIANGLE, "SWITCH WEAPON" }, { PB_L3, "SPRINT, HOLD BREATH" }, { PB_R3, "KNIFE" },
+        };
+        snprintf(line, sizeof line, "LAYOUT: %s", LAYOUT_NAMES[g_pf->button_layout]);
+        text(40, 64, 1, GREEN, line);
+        snprintf(line, sizeof line, "%-14s%s", "LEFT STICK", g_pf->southpaw ? "LOOK" : "MOVE");
+        text(40, 84, 1, WHITE, line);
+        snprintf(line, sizeof line, "%-14s%s", "RIGHT STICK", g_pf->southpaw ? "MOVE" : "LOOK");
+        text(40, 102, 1, WHITE, line);
+        int y = 120;
+        for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++, y += 18) {
+            const uint16_t acts = controls_buttons(g_pf->button_layout, keys[i].bit);
+            for (unsigned k = 0; k < sizeof actions / sizeof actions[0]; k++)
+                if (actions[k].bit == acts) snprintf(line, sizeof line, "%-14s%s", keys[i].button, actions[k].does);
+            text(40, y, 1, WHITE, line);
+        }
+        text(40, y, 1, WHITE, "D-PAD         EQUIPMENT AND NIGHT VISION");
+        text(40, y + 18, 1, WHITE, "SELECT        SCOREBOARD");
+        text(40, y + 36, 1, WHITE, "START         MENU");
         help = "O BACK";
         break;
     }
     case S_OPTIONS: {
-        char rows[6][48];
-        snprintf(rows[0], sizeof rows[0], "LOOK SENSITIVITY   %d", g_pf->sensitivity);
-        snprintf(rows[1], sizeof rows[1], "INVERT LOOK        %s", g_pf->invert ? "ON" : "OFF");
-        snprintf(rows[2], sizeof rows[2], "SOUND VOLUME       %d", g_pf->volume);
-        snprintf(rows[3], sizeof rows[3], "DEBUG OVERLAY      %s", g_pf->overlay ? "ON" : "OFF");
-        snprintf(rows[4], sizeof rows[4], "UNLOCK ALL         %s", g_pf->unlock_all ? "ON" : "OFF");
-        snprintf(rows[5], sizeof rows[5], "PLAYER NAME        %s", g_pf->name);
-        for (int i = 0; i < 6; i++) text(40, 100 + i * 28, i == 5 ? 1 : 2, i == cur ? GOLD : WHITE, rows[i]);
-        help = cur == 5 ? "X EDIT NAME   O BACK" : "LEFT/RIGHT CHANGE   O BACK";
+        char rows[OPT_COUNT][48];
+        snprintf(rows[OPT_VOLUME], sizeof rows[0], "SOUND VOLUME       %d", g_pf->volume);
+        snprintf(rows[OPT_OVERLAY], sizeof rows[0], "DEBUG OVERLAY      %s", g_pf->overlay ? "ON" : "OFF");
+        snprintf(rows[OPT_UNLOCK], sizeof rows[0], "UNLOCK ALL         %s", g_pf->unlock_all ? "ON" : "OFF");
+        snprintf(rows[OPT_NAME], sizeof rows[0], "PLAYER NAME        %s", g_pf->name);
+        for (int i = 0; i < OPT_COUNT; i++) text(40, 100 + i * 28, i == OPT_NAME ? 1 : 2, i == cur ? GOLD : WHITE, rows[i]);
+        help = cur == OPT_NAME ? "X EDIT NAME   O BACK" : "LEFT/RIGHT CHANGE   O BACK";
         break;
     }
     case S_NAME: {

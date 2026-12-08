@@ -26,7 +26,15 @@ typedef struct {
     struct { uint16_t index; int32_t value; } stat[PROFILE_STATS];
     unsigned n;
     /* options */
-    int sensitivity;     /* 1..10, 5 is the stock turn rate */
+    int sensitivity;     /* 1..10 left and right, 5 is the stock turn rate */
+    int sensitivity_v;   /* 1..10 up and down */
+    int sensitivity_ads; /* 1..10 while aiming down sights, 5 changes nothing */
+    int deadzone_move, deadzone_look;   /* 0..40 percent of the stick's travel */
+    int look_curve;      /* CURVE_ of core/controls.h */
+    int southpaw;        /* move with the right stick, look with the left */
+    int button_layout;   /* LAYOUT_ of core/controls.h */
+    int aim_toggle, sprint_toggle;      /* press once instead of holding */
+    int vibration;
     int invert;          /* look up/down reversed */
     int volume;          /* 0..10 */
     int overlay;         /* debug overlay */
@@ -37,6 +45,8 @@ typedef struct {
 } Profile;
 
 void profile_defaults(Profile *p);
+/* Only the control settings back to what a new profile has. */
+void profile_default_controls(Profile *p);
 /* Takes a player name: characters a server's command line cannot carry are dropped, as are spaces at either end;
  * an empty result leaves the old name. */
 void profile_set_name(Profile *p, const char *name);
