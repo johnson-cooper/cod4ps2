@@ -37,8 +37,18 @@ void vu1w_begin(void);
 int vu1w_batch_safe(const Vu1View *v, const RmsBatch *b);
 /* Appends a batch to the chain. Returns 0 when the chain is full. */
 int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t batch_index, const Vu1Mat *m);
-/* Sends the chain (waits for the previous one) and waits until it has been drawn. Returns triangles submitted. */
+/* Sends the chain after waiting for the previous one; the caller decides when to wait for this one (vu1_wait). Returns triangles
+ * submitted. */
 unsigned vu1w_submit(void);
+
+/* Leaves GS state out of the chain when it equals the previous batch's. */
+void vu1w_set_skip_same(int on);
+/* Which microprogram the next chains upload: the first one, or the paired one. */
+void vu1w_set_fast(int on);
+/* Write the chain past the data cache. */
+void vu1w_set_uncached(int on);
+/* The colours built by vu1w_init for a batch: 4 bytes per vertex, 3 vertices per triangle, in index order. */
+const uint8_t *vu1w_colors(uint32_t batch_index);
 
 void vu1w_stats_reset(void);
 unsigned vu1w_stat_tris(void);       /* triangles submitted to VU1 in the last submit */

@@ -47,6 +47,11 @@ void scene_tick(Camera *c, const PadState *pad, float dt);
 void scene_draw(GSGLOBAL *gs, const Camera *c, SceneStats *stats);
 /* The EE time the last frame's work took, without the wait for the screen: sets how much of a heavy view is drawn. */
 void scene_frame_time(float work_ms);
+/* The speed-ups, each switchable so that their timings can be compared. */
+void scene_set_fixes(int setup, int overlap, int clip, int vu1, int lists, int sort);
+/* Texture filtering of the mip-mapped world: bilinear if on, else trilinear. */
+void scene_set_bilinear(int on);
+unsigned scene_solid_limit(void);   /* the number of solid batches a view may draw just now */
 /* The camera's basis and projection, for other things drawn into the world after scene_draw. */
 typedef struct {
     float pos[3], right[3], up[3], fwd[3];   /* scene space: metres, y up, CoD4's y on z */

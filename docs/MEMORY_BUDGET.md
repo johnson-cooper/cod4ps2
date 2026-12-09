@@ -35,7 +35,7 @@ Note: a "probe the largest malloc" approach was tried and rejected - newlib's `s
 
 | Item | KiB |
 |---|---:|
-| 2 x 512x448 CT16 draw buffers + 512x448 Z16S | 1344 |
+| 2 x 512x448 CT16 draw buffers + 512x448 Z16 (Z16S is requested; gsKit replaces it) | 1344 |
 | M1 test textures (3 x 64x64 CT32) | 48 |
 | Used total (overlay) | 1392 |
 | Free for textures | ~2700 |
@@ -155,3 +155,5 @@ View model file buffer 560 to 568 KiB (largest weapon 577,280 B). With the fade 
 
 - Static data added: a 16 KiB thread stack and a 24 KiB camouflage patch buffer (the patch no longer goes through the frame scratch arena).
 - Boot log of a build with this change plus a temporary test hook: probe 29,981 KiB, arenas 26,112 KiB, 3,869 KiB left (3,584 required). Free heap in a match and the heavy maps were not re-measured.
+
+Speed fixes (2026-12-08): no new arena memory. The chains of one frame's passes are now written one behind another into the same DMA tag array and constant blocks, so that one can be built while the previous one is drawn; they start over from the beginning, after waiting, when little room is left. The second microprogram adds about 1 KiB to the program image.

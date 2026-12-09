@@ -202,6 +202,7 @@ static int read_hud_list(Session *s, BR *r)
             e->align_org = (uint8_t)hw[7]; e->align_screen = (uint8_t)hw[8];
             for (int k = 0; k < 4; k++) e->color[k] = (uint8_t)(hw[9] >> (8 * k));
             e->label = (uint16_t)hw[13]; e->text = (uint16_t)hw[31]; e->value = word_f(hw[30]); e->time = (int32_t)hw[28];
+            e->fx_birth = (int32_t)hw[34]; e->fx_decay_at = (uint16_t)hw[36]; e->fx_decay_ms = (uint16_t)hw[37];
         }
     }
     s->hud_count = total;

@@ -18,7 +18,7 @@ Last updated 2026-12-07. "Done" below means seen working in PCSX2 unless hardwar
 ## Milestone 1 - verified (PCSX2 MCP build, 2026-12-06)
 
 - Builds through PS2Build (`ps2.yaml`), 205 KB ELF at `build/bin/cod4ps2.elf`.
-- Boots in PCSX2 (fast boot, host: file system); arenas created; GS 512x448 NTSC interlaced field mode, CT16 + Z16S.
+- Boots in PCSX2 (fast boot, host: file system); arenas created; GS 512x448 NTSC interlaced field mode, CT16 + Z16 (Z16S is requested; the installed gsKit replaces it).
 - Textured, depth-tested 3D scene with near-plane and guard-band clipping; 1228 triangles/frame.
 - 59.9 fps / 16.7 ms steady in PCSX2 (emulator figure, **not** hardware).
 - DualShock 2 detected in analog mode (`PAD OK ANALOG` on the overlay). **Stick movement and button handling were not exercised** in this run (no input injection yet).
@@ -166,3 +166,7 @@ Done: the scoreboard shows during the intermission; weapon meshes and sounds loa
 ## Control settings (2026-12-08)
 
 Done: dead zones, sensitivities, look response, stick and button layouts, aim and sprint toggles, vibration. Desktop tests and PCSX2, then reported working on hardware by the maintainer.
+
+## Frame rate, first fixes (2026-12-08)
+
+Five switchable speed fixes are in (see PERFORMANCE.md). Next: a console reading with them on and off, and a `NO PIXELS` reading to split VU1 from GS time. That split decides whether triangle strips (VU1) or texture and fill work (GS) comes next.

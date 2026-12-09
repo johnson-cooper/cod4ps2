@@ -41,6 +41,14 @@ typedef struct __attribute__((aligned(16))) {
 int vu1_init(void);                          /* resets VIF1 and the DMA channel; returns 1 on success */
 void vu1_flush_cache(void);                  /* writes back the data cache before DMA reads main memory */
 int vu1_send(const DmaTag *chain, unsigned n_tags);   /* sends a chain on VIF1 (tag transfer on) and waits until VU1 and the GIF are idle */
+/* The same without the final wait. Until vu1_wait returns, the chain and what it refers to must not change, and nothing may go
+ * to the GS by another path (gsKit_queue_exec, a texture upload, the screen flip). */
+void vu1_kick(const DmaTag *chain);
+int vu1_wait(int perf_slot);   /* for the chain in flight, if any; the idle time is counted under perf_slot. 0 = it timed out */
+int vu1_busy(void);            /* a chain was kicked and has not been waited for */
+/* While vu1_send waits it calls `fn` again and again; each call does one short piece of work and returns 1, or 0 when there is
+ * none. The work must not touch anything the chain reads. NULL turns it off. */
+void vu1_set_idle_work(int (*fn)(void));
 /* NULL while VU1 works. After a chain did not finish in time: the registers at that moment; vu1_send then does nothing. */
 const char *vu1_fault(void);
 /* Stage 1: uploads the self-test microprogram and has VU1 kick one hand-built triangle to the GS. Returns 1 on success. */

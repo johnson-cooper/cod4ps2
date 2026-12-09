@@ -23,6 +23,8 @@ int players_init(GSGLOBAL *gs, Arena *perm);               /* reserve buffers an
 void players_load(GSGLOBAL *gs, const char *map);          /* the bodies of this map's factions; quiet if there is no file */
 /* Draws the players nearest first, after the world. `drawn` (n entries) is set to 1 for every player that needs no
  * stand-in (drawn, or out of view); returns the triangles sent to the GS. */
+/* 0 when a body at `origin` (CoD4 units, at the feet) cannot be on screen: players_draw would leave it out anyway. */
+int players_in_view(const Camera *c, const float origin[3]);
 unsigned players_draw(GSGLOBAL *gs, const Camera *c, const PlayerPose *p, unsigned n, uint8_t *drawn);
 
 #endif

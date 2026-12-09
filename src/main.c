@@ -7,6 +7,7 @@
 
 #include "core/common.h"
 #include "debug/overlay.h"
+#include "debug/perf.h"
 #include "debug/shot.h"
 #include "collision/clp.h"
 #include "filesystem/fs.h"
@@ -56,6 +57,8 @@ static int g_uploading;
 static int g_slot_req;                 /* a d-pad action slot pressed since the last usercmd: 1..4 */
 static uint16_t g_tapped;              /* knife, grenade and fire buttons pressed since the last usercmd: a tap is not lost */
 #define PM_INTERMISSION 5u              /* the player state's type between the end of a match and the next */
+#define ANNOUNCE_MS 3000       /* how long a server announcement stays at most ... */
+#define ANNOUNCE_FADE_MS 1000  /* ... fading out over the last of it */
 #define SWING_MS 450u                   /* how long the knife swing is shown */
 static uint8_t g_wt_kind[256], g_wt_alt[256];   /* weapons.tbl: explosive kind and alternate-mode weapon */
 static int g_sw_req;                   /* triangle pressed since the last usercmd */
@@ -91,8 +94,9 @@ static long read_map_file(const char *ext, Arena *a, void **out)
     return fs_read_file(path, a, out);
 }
 
-/* Loads the converter's map pack, validates it, and checks point-contents answers against the golden file
- * produced from cod4-decomp's collision code. Results go to the log and the overlay. */
+/* Loads the converter's map pack and validates it. With a file cod4ps2/selftest.txt (a development test, not needed for
+ * play) it also checks point-contents answers against the golden file produced from cod4-decomp's collision code.
+ * Results go to the log and the overlay. */
 static void load_world(OverlayStats *os, Clp *clp, int *clp_ok)
 {
     Arena *map = mem_arena(ARENA_MAP);
@@ -131,6 +135,11 @@ static void load_world(OverlayStats *os, Clp *clp, int *clp_ok)
            (unsigned)clp->n_lb_nodes, (unsigned)clp->n_spawns);
 
     const size_t gold_mark = arena_mark(map);   /* the golden points are only needed for the check: the memory is handed back afterwards */
+    if (fs_read_file("cod4ps2/selftest.txt", map, &gold) < 0) {
+        snprintf(os->golden_line, sizeof os->golden_line, "GOLDEN CHECK OFF");
+        return;
+    }
+    arena_reset_to(map, gold_mark);
     long gsz = read_map_file("points", map, &gold);
     if (gsz < 0) {
         snprintf(os->golden_line, sizeof os->golden_line, "NO GOLDEN FILE");
@@ -162,7 +171,7 @@ static Rms g_rms_data;
 /* Loads the render mesh pack. Needs the collision data (spawns) for the tour; returns 1 if the world mesh is active. */
 /* 1 when solid world brushes block the line from the eye to every sampled point of a body, so it need not be drawn.
  * Only SOLID brushes count: anything doubtful (clips, glass, terrain, props) leaves the player visible. */
-static int player_hidden(const Clp *clp, const float eye[3], const PlayerPose *p)
+static int player_sample_blocked(const Clp *clp, const float eye[3], const PlayerPose *p, int k)
 {
     static const float zero[3] = { 0.0f, 0.0f, 0.0f };
     const float top = p->stance == PLAYER_STAND ? 66.0f : p->stance == PLAYER_CROUCH ? 48.0f : 18.0f;
@@ -175,13 +184,36 @@ static int player_hidden(const Clp *clp, const float eye[3], const PlayerPose *p
     /* head, middle, feet, then the two sides (across the line of sight, or along a lying body) */
     const float ax = lying ? yc * 46.0f : -dy * 20.0f, ay = lying ? ys * 46.0f : dx * 20.0f;
     const float at[5][3] = { { 0, 0, top }, { 0, 0, top * 0.55f }, { 0, 0, 8.0f }, { ax, ay, top * 0.6f }, { -ax, -ay, top * 0.6f } };
-    for (int k = 0; k < 5; k++) {
-        const float end[3] = { p->origin[0] + at[k][0], p->origin[1] + at[k][1], p->origin[2] + at[k][2] };
-        ClpTrace t;
-        clp_trace_init(&t);
-        clp_box_trace(clp, &t, eye, end, zero, zero, 1);
-        if (t.fraction >= 1.0f || t.start_solid) return 0;
+    const float end[3] = { p->origin[0] + at[k][0], p->origin[1] + at[k][1], p->origin[2] + at[k][2] };
+    ClpTrace t;
+    clp_trace_init(&t);
+    clp_box_trace(clp, &t, eye, end, zero, zero, 1);
+    return t.fraction < 1.0f && !t.start_solid;
+}
+
+/* This frame's hidden-player checks, done a line at a time so that they can fill the waits for VU1. A player is hidden when
+ * all five lines are blocked. */
+static struct {
+    const Clp *clp;
+    const PlayerPose *pose;
+    float eye[3];
+    unsigned n, at;
+    int sample;
+    uint8_t hidden[SESSION_ENTS];
+} g_seek;
+
+static int seek_step(void)
+{
+    if (g_seek.at >= g_seek.n) return 0;
+    const uint32_t t0 = ee_cycles();
+    if (!player_sample_blocked(g_seek.clp, g_seek.eye, &g_seek.pose[g_seek.at], g_seek.sample)) {
+        g_seek.hidden[g_seek.at++] = 0;
+        g_seek.sample = 0;
+    } else if (++g_seek.sample == 5) {
+        g_seek.hidden[g_seek.at++] = 1;
+        g_seek.sample = 0;
     }
+    perf_add(PERF_TRACE, ee_cycles() - t0);
     return 1;
 }
 
@@ -729,6 +761,7 @@ int main(int argc, char **argv)
     unsigned ring_n = 0, ring_i = 0;
     uint32_t last = ee_cycles();
     float accum = 0.0f;
+    if (g_profile.overlay == 3) g_profile.overlay = 2;   /* never start a session with the picture cut off */
     int show_overlay = g_profile.overlay;
     shot_init(mem_arena(ARENA_PERM));
     if (shot_active()) { show_overlay = 0; menu_close(); }
@@ -742,6 +775,8 @@ int main(int argc, char **argv)
     for (;;) {
         uint32_t now = ee_cycles();
         float dt = (float)(uint32_t)(now - last) / (float)EE_HZ;
+        perf_add(PERF_FRAME, now - last);
+        perf_frame_end();
         last = now;
         const float frame_ms = dt * 1000.0f;   /* before the clamp: the readout for slow frames wants the truth */
         if (dt > 0.25f)
@@ -1123,7 +1158,16 @@ int main(int argc, char **argv)
 
         gfx_begin_frame(gs, GS_SETREG_RGBAQ(0x78, 0x7E, 0x74, 0x00, 0x00));
         const uint32_t cyc0 = ee_cycles();
-        if (sess.map_name[0] && strcmp(sess.map_name, g_map) != 0 && strcmp(sess.map_name, g_map_failed) != 0 && net_drive) {   /* the server is on another level: load its files if the disc has them */
+        perf_add(PERF_LOGIC, cyc0 - now);
+        /* The timing test "NO PIXELS": VU1 and the GS get the same work, but nearly nothing is filled. */
+        if (show_overlay == 3) gsKit_set_scissor(gs, GS_SETREG_SCISSOR(0, 1, 0, 1));   /* all zeros would mean "reset" to gsKit */
+        /* The server is on another level: load its files, if the disc has them, as soon as the match's updates arrive, so that
+         * it is done before a class is chosen. One frame goes out first to say so, as nothing is drawn while it loads. */
+        static int load_told;
+        const int load_due = in_game && sess.snaps_ok && sess.map_name[0] && strcmp(sess.map_name, g_map) != 0 && strcmp(sess.map_name, g_map_failed) != 0;
+        if (!load_due) load_told = 0;
+        else if (load_told) {
+            load_told = 0;
             char nm[40];
             if (sscanf(sess.map_name, "%39[A-Za-z0-9_]", nm) == 1 && strcmp(nm, sess.map_name) == 0) {
                 printf("map: loading %s (was %s)\n", nm, g_map);
@@ -1146,20 +1190,24 @@ int main(int argc, char **argv)
         unsigned n_friends = 0;
         const int map_ok = g_world_loaded && (!sess.map_name[0] || strcmp(sess.map_name, g_map) == 0);   /* only the converted level is on the disc */
         aim_update(&sess, &pad, net_drive, dt, net_ms);
+        gfx_set_narrow_clear(g_profile.fix_setup);
+        scene_set_bilinear(g_profile.bilinear);
+        scene_set_fixes(g_profile.fix_setup, g_profile.fix_overlap, g_profile.fix_clip, g_profile.fix_vu1, g_profile.fix_lists, g_profile.fix_sort);
         scene_set_fov(g_aim_fov);   /* aiming down sights narrows the view */
-        if (map_ok) scene_draw(gs, &cam, &ss);   /* another level's camera would float the Shipment geometry in the void */
+        static PlayerPose pose[SESSION_ENTS];
+        static uint8_t pose_alive[SESSION_ENTS], drawn[SESSION_ENTS];
+        static uint16_t pose_num[SESSION_ENTS];
+        unsigned np = 0;
+        g_seek.n = g_seek.at = 0;
+        g_seek.sample = 0;
+        /* The players are listed before the world is drawn, so that their hidden checks can run while it waits for VU1. */
         if (net_drive && map_ok) {
-            static PlayerPose pose[SESSION_ENTS];
-            static uint8_t pose_alive[SESSION_ENTS], drawn[SESSION_ENTS];
             static float walk[1024];           /* walk cycle position per entity number */
             static uint32_t died[1024], seen[1024], frame_no;   /* when each corpse appeared, and the last frame it was there */
             frame_no++;
             static uint32_t walk_ms;
             const float walk_dt = walk_ms && net_ms - walk_ms < 200u ? (float)(net_ms - walk_ms) * 0.001f : 0.0f;
             walk_ms = net_ms;
-            float feet[SESSION_ENTS][3];
-            unsigned np = 0, nf = 0;
-            uint16_t pose_num[SESSION_ENTS];
             const int32_t span = sess.snap_time - sess.prev_snap_time;
             const int32_t rt = clock_time(&g_clock, net_ms);
             float alpha = span > 0 ? (float)(rt - sess.prev_snap_time) / (float)span : 1.0f;
@@ -1205,15 +1253,39 @@ int main(int argc, char **argv)
                     *wk -= floorf(*wk);
                     pp->phase = *wk;
                 }
-                if (clp_ok) {
-                    const float eye[3] = { cam.x / 0.0254f, cam.z / 0.0254f, cam.y / 0.0254f };
-                    if (player_hidden(&clp, eye, pp)) continue;
-                }
+                if (g_profile.fix_players && !players_in_view(&cam, pp->origin)) continue;   /* off screen: never drawn, so never checked */
                 pose_num[np] = e->num;
                 pose_alive[np++] = (uint8_t)!corpse;
             }
+            if (clp_ok) {
+                g_seek.clp = &clp;
+                g_seek.pose = pose;
+                g_seek.eye[0] = cam.x / 0.0254f; g_seek.eye[1] = cam.z / 0.0254f; g_seek.eye[2] = cam.y / 0.0254f;
+                g_seek.n = np;
+            }
+        }
+        const uint32_t world_t0 = ee_cycles();
+        if (g_profile.fix_players) vu1_set_idle_work(seek_step);
+        if (map_ok) scene_draw(gs, &cam, &ss);   /* another level's camera would float the Shipment geometry in the void */
+        vu1_set_idle_work(NULL);
+        perf_add(PERF_WORLD, ee_cycles() - world_t0);
+        if (net_drive && map_ok) {
+            float feet[SESSION_ENTS][3];
+            unsigned nf = 0;
+            while (seek_step()) {}   /* what the waits did not get through */
+            if (g_seek.n) {
+                unsigned kept = 0;
+                for (unsigned i = 0; i < np; i++) {
+                    if (g_seek.hidden[i]) continue;
+                    pose[kept] = pose[i];
+                    pose_num[kept] = pose_num[i];
+                    pose_alive[kept++] = pose_alive[i];
+                }
+                np = kept;
+            }
             const uint32_t pt0 = ee_cycles();
             const unsigned ptris = players_draw(gs, &cam, pose, np, drawn);
+            perf_add(PERF_PLAYERS, ee_cycles() - pt0);
             {
                 static unsigned pframes;
                 if (ptris && ++pframes % 300u == 1u) printf("players: %u in sight, %u tris, %.1f ms EE\n", np, ptris, (double)ms_since(pt0));
@@ -1296,7 +1368,9 @@ int main(int argc, char **argv)
                         l->rgba = GS_SETREG_RGBAQ(0x80, 0x20, 0x18, 0x80, 0);
                     }
                 }
+                const uint32_t fx_t0 = ee_cycles();
                 fx_draw(gs, &cam, net_ms);
+                perf_add(PERF_FX, ee_cycles() - fx_t0);
             }
         }
         {   /* the held weapon, over the world: hidden when dead or not in a game */
@@ -1344,6 +1418,7 @@ int main(int argc, char **argv)
                     static unsigned frames;
                     const uint32_t t0 = ee_cycles();
                     const unsigned tris = viewmodel_draw(gs, g_aim_fov, g_aim, kick, lower, reload, sprint, swing);
+                    perf_add(PERF_GUN, ee_cycles() - t0);
                     if (++frames % 300u == 0u) printf("viewmodel: %u tris, %.1f ms EE\n", tris, (double)ms_since(t0));
                     if (kick > 0.7f)   /* the first two frames after a shot */
                         viewmodel_flash(gs, g_aim_fov, g_aim, kick, frames);
@@ -1363,6 +1438,7 @@ int main(int argc, char **argv)
             } else if (left && g_shock_kind == 2) fx_wash(gs, 190, 180, 150, 20u + (left > 1000u ? 40u : left / 25u));
             else if (left && g_shock_kind == 3) fx_wash(gs, 20, 10, 10, left > 500u ? 36u : left * 36u / 500u);
         }
+        if (show_overlay == 3) gsKit_set_scissor(gs, GS_SETREG_SCISSOR(0, gs->Width - 1, 0, gs->Height - 1));
         const uint32_t cyc1 = ee_cycles();
 
         os.frame++;
@@ -1390,6 +1466,18 @@ int main(int argc, char **argv)
                 char raw[40], txt[48];
                 const char *lab = e->kind == 1 ? sess.loc[e->text & 511u] : sess.loc[e->label & 511u];
                 if (strstr(lab, "MP_PLUS")) continue;   /* the server's score popup: ui/hud shows the experience gained */
+                /* Announcements (a kill streak earned, the match's opening lines) are never hidden by the server: it gives them a
+                 * time to decay, and it is for the client to take them away then. */
+                unsigned alpha = e->color[3];
+                if (e->fx_birth && (e->fx_decay_at || e->fx_decay_ms)) {
+                    /* no longer than ANNOUNCE_MS, whatever the server asks (the stock scripts ask for five seconds) */
+                    int32_t end = (int32_t)e->fx_decay_at + (int32_t)e->fx_decay_ms, from = e->fx_decay_at;
+                    if (end > ANNOUNCE_MS) end = ANNOUNCE_MS;
+                    if (from > end - ANNOUNCE_FADE_MS) from = end > ANNOUNCE_FADE_MS ? end - ANNOUNCE_FADE_MS : 0;
+                    const int32_t age = srv_now - e->fx_birth;
+                    if (age >= end) continue;
+                    if (age > from) alpha = alpha * (unsigned)(end - age) / (unsigned)(end - from);
+                }
                 hud_label(lab, raw, sizeof raw);
                 if (e->kind == 2) snprintf(txt, sizeof txt, "%s %d", raw, (int)e->value);
                 else if (e->kind == 7 || e->kind == 8) {
@@ -1409,7 +1497,7 @@ int main(int argc, char **argv)
                 const int ax = (e->align_org >> 2) & 3;
                 if (ax == 1) x -= tw / 2; else if (ax == 2) x -= tw;
                 l->x = x; l->y = y; l->scale = sc;
-                l->rgba = GS_SETREG_RGBAQ(e->color[0] >> 1, e->color[1] >> 1, e->color[2] >> 1, (e->color[3] >> 1), 0);
+                l->rgba = GS_SETREG_RGBAQ(e->color[0] >> 1, e->color[1] >> 1, e->color[2] >> 1, (alpha >> 1), 0);
                 snprintf(l->text, sizeof l->text, "%s", txt);
             }
             {   /* our own kills and deaths, for the barracks */
@@ -1560,7 +1648,7 @@ int main(int argc, char **argv)
                 l->scale = 2; l->x = px; l->y = py;
                 l->rgba = GS_SETREG_RGBAQ(e->color[0] >> 1, e->color[1] >> 1, e->color[2] >> 1, 0x80, 0);
             }
-            if (!map_ok) {   /* the server rotated to a level this build has no assets for: say so instead of drawing it against the wrong world */
+            if (!map_ok && !load_due) {   /* the server rotated to a level this build has no assets for: say so instead of drawing it against the wrong world */
                 nl = 0;
                 OverlayLine *l = &hl[nl++];
                 snprintf(l->text, sizeof l->text, "MAP %.24s HAS NO PS2 DATA", sess.map_name);
@@ -1569,7 +1657,12 @@ int main(int argc, char **argv)
             }
             const int clear = !menu_active();   /* nothing of the HUD behind a menu */
             if (map_ok && clear) hud_draw(gs, &hs);
-            for (unsigned i = 0; clear && i < nl; i++) art_shadow_text(gs, hl[i].scale == 2 ? ART_BIG : ART_NORMAL, hl[i].x, hl[i].y, hl[i].rgba, hl[i].text);
+            for (unsigned i = 0; clear && i < nl; i++) {   /* the shadow fades with the text */
+                const int font = hl[i].scale == 2 ? ART_BIG : ART_NORMAL;
+                const unsigned a = (unsigned)(hl[i].rgba >> 24) & 0xFFu;
+                art_text(gs, font, hl[i].x + 1, hl[i].y + 1, GS_SETREG_RGBAQ(0, 0, 0, a * 0x68u / 0x80u, 0), hl[i].text);
+                art_text(gs, font, hl[i].x, hl[i].y, hl[i].rgba, hl[i].text);
+            }
             for (unsigned i = 0; clear && map_ok && i < n_friends; i++) art_shadow_text(gs, ART_NORMAL, friends[i].x, friends[i].y, friends[i].rgba, friends[i].text);
             if (map_ok && clear) {
                 hits_draw(gs, &sess, aim_yaw, net_ms);
@@ -1600,6 +1693,14 @@ int main(int argc, char **argv)
             else join_status(&join_to, net_state() == NET_READY, conn_started, &conn, &x4, x4_fields_ok);
         }
         menu_draw(gs);
+        if (load_due) {
+            OverlayLine l = { .scale = 2 };
+            snprintf(l.text, sizeof l.text, "LOADING %.24s", sess.map_name);
+            l.x = (int)gs->Width / 2 - (int)strlen(l.text) * 6; l.y = (int)gs->Height / 2 - 8;
+            l.rgba = GS_SETREG_RGBAQ(0xF0, 0xD0, 0x30, 0x80, 0);
+            overlay_table(gs, l.x - 8, l.y - 6, l.x + (int)strlen(l.text) * 12 + 8, l.y + 22, &l, 1);
+            load_told = 1;
+        }
         {   /* stats the server sent: written now and then, not every time */
             static uint32_t saved_ms;
             if (g_profile_changed && !menu_active() && net_ms - saved_ms > 60000u) { saved_ms = net_ms; profile_save(); }
@@ -1607,7 +1708,7 @@ int main(int argc, char **argv)
         {   /* A console has no log to read: with the debug overlay on, say when frames take far too long or VU1 was given up. */
             static unsigned slow;
             slow = frame_ms > 100.0f ? slow + 1u : 0u;
-            if (show_overlay && (slow >= 3u || vu1_fault())) {
+            if (show_overlay == 1 && (slow >= 3u || vu1_fault())) {
                 OverlayLine l[2];
                 snprintf(l[0].text, sizeof l[0].text, "FRAME %.0f SCENE %.0f VU %.0f FLIP %.0f MS", (double)frame_ms, (double)os.ms_scene, (double)os.ms_vu, (double)os.ms_flip);
                 snprintf(l[1].text, sizeof l[1].text, "%.47s", vu1_fault() ? vu1_fault() : "");
@@ -1616,7 +1717,12 @@ int main(int argc, char **argv)
             }
         }
 #ifndef COD4PS2_NO_OVERLAY
-        if (show_overlay && !(pad.down & PB_SELECT) && !menu_active()) {
+        if (show_overlay >= 2 && !(pad.down & PB_SELECT) && !menu_active()) {
+            char fixes_on[8] = { (char)('0' + g_profile.fix_players), (char)('0' + g_profile.fix_setup), (char)('0' + g_profile.fix_overlap),
+                                 (char)('0' + g_profile.fix_clip), (char)('0' + g_profile.fix_vu1), (char)('0' + g_profile.fix_lists), (char)('0' + g_profile.fix_sort), 0 };
+            perf_draw(gs, show_overlay == 3, fixes_on, ss.w_vu_batches, ss.w_vu_tris, scene_solid_limit(), ss.w_tris_over_budget);
+        }
+        if (show_overlay == 1 && !(pad.down & PB_SELECT) && !menu_active()) {
             /* The numbers are latched ~4 times a second: values rewritten every frame read as a flickering panel. */
             if ((os.frame & 15u) == 1u) os_shown = os;
             os_shown.frame = os.frame;
@@ -1624,13 +1730,15 @@ int main(int argc, char **argv)
         }
 #endif
 
+        perf_add(PERF_HUD, ee_cycles() - cyc1);
+        vu1_wait(PERF_WAIT_END);   /* the last chain of the world may still be drawing; nothing else may go to the GS before */
         const uint32_t cyc2 = ee_cycles();
         {
             /* A frame whose CPU work passes ~15 ms misses its vertical blank and lasts 33 ms; alternating 16/33 ms frames at the
              * spots where the scene is heavy reads as flicker. Count them over 60 frames; 6 or more -> hold 30 Hz until the
              * work has stayed under 11 ms for 120 frames. */
             const float work_ms = (float)(cyc2 - now) * (1000.0f / (float)EE_HZ);
-            if (map_ok) scene_frame_time(work_ms);
+            if (map_ok && show_overlay < 2) scene_frame_time(work_ms);   /* the timing modes hold the amount drawn still */
             if (!hold30) {
                 if (work_ms > 15.0f) pace_slow++;
                 if (++pace_window >= 60u) { if (pace_slow >= 6u) { hold30 = 1; pace_calm = 0; printf("pacing: 30 Hz hold on at frame %lu (scene %.1f overlay %.1f work %.1f ms)\n", (unsigned long)os.frame, os.ms_scene, (float)(cyc2 - cyc1) * (1000.0f / (float)EE_HZ), work_ms); } pace_window = pace_slow = 0; }

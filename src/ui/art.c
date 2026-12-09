@@ -10,6 +10,8 @@
 
 #include "debug/overlay.h"
 #include "ui/progress.h"
+#include "debug/perf.h"
+#include "renderer/vu1.h"
 
 #define Z 0xFFFF
 #define HEAD 44u
@@ -85,6 +87,7 @@ void art_reset(void) { g_uploaded = 0; }
 static void send(const void *mem, int width, int height, u32 vram, u32 psm, u32 tbw, u8 clut)
 {
     SyncDCache((void *)mem, (uint8_t *)mem + (psm == GS_PSM_T4 ? width * height / 2 : width * height * 4));
+    vu1_wait(PERF_WAIT_END);   /* the world may still be drawing */
     gsKit_texture_send((u32 *)mem, width, height, vram, psm, tbw, clut);
 }
 

@@ -1,0 +1,162 @@
+; CoD4PS2 - VU1 world triangle program, v2: the same arithmetic as vu1_world.vsm (which keeps the description of memory and
+; constants), scheduled so that upper and lower instructions run side by side. Its output must be the same, bit for bit.
+;
+; Differences in how the work is done:
+;   - the three divides run while the clip tests and the other transforms are being done;
+;   - texture coordinates and colours are loaded, and positions offset and converted, before it is known that the triangle will be
+;     kept (the lower slots are free then);
+;   - the distance fade is skipped when the batch has none: constant 909.y (vi12) is 0 when fade_a = 1 and fade_b = 0;
+;   - the next triangle's positions are loaded at the end of the loop, and its first transform step sits in the branch delay slot.
+;
+; Timing rules relied on (the hardware interlocks vector registers, but not Q or the flags):
+;   - Q is read only after WAITQ, or in the pair that starts the next DIV (which then still sees the old value);
+;   - FCAND comes at least 4 pairs after the last CLIPW;
+;   - between OPMSUB and FMAND there are exactly three pairs, and their upper slots hold only FTOI0, which sets no MAC flags;
+;   - an integer register tested by a branch is not written in the pair just before it.
+; SPDX-License-Identifier: GPL-3.0-only
+.vu
+.align 4
+.global vu1_world_fast_start
+vu1_world_fast_start:
+    nop                          xtop vi02
+    nop                          xitop vi03
+    nop                          lq.xyzw vf01, 900(vi00)
+    nop                          lq.xyzw vf02, 901(vi00)
+    nop                          lq.xyzw vf03, 902(vi00)
+    nop                          lq.xyzw vf04, 903(vi00)
+    nop                          lq.xyzw vf05, 904(vi00)
+    nop                          lq.xyzw vf06, 905(vi00)
+    nop                          lq.xyzw vf07, 906(vi00)
+    nop                          lq.xyzw vf08, 907(vi00)
+    nop                          lq.xyzw vf09, 908(vi00)
+    nop                          ilw.x vi10, 909(vi00)
+    nop                          ilw.y vi12, 909(vi00)
+    nop                          iaddiu vi04, vi02, 0
+    nop                          iaddiu vi05, vi02, 72
+    nop                          iaddiu vi06, vi02, 144
+    nop                          iaddiu vi09, vi02, 216
+    nop                          iaddiu vi07, vi02, 217
+    nop                          iaddiu vi08, vi00, 0
+    nop                          lq.xyzw vf12, 0(vi04)
+    nop                          lq.xyzw vf13, 1(vi04)
+    nop                          lq.xyzw vf14, 2(vi04)
+    itof0.xyzw vf12, vf12        nop
+    itof0.xyzw vf13, vf13        nop
+    itof0.xyzw vf14, vf14        nop
+    mulax.xyzw ACC, vf01, vf12x  nop
+tri_loop:
+    ; ---- transform (clip = vf21, vf22, vf23), guard / near tests and projection (o = vf24, vf28, vf29; Q kept in w)
+    madday.xyzw ACC, vf02, vf12y nop
+    maddaz.xyzw ACC, vf03, vf12z nop
+    maddw.xyzw vf21, vf04, vf00w nop
+    mulax.xyzw ACC, vf01, vf13x  nop
+    madday.xyzw ACC, vf02, vf13y nop
+    maddaz.xyzw ACC, vf03, vf13z nop
+    maddw.xyzw vf22, vf04, vf00w nop
+    mulax.xyzw ACC, vf01, vf14x  div Q, vf00w, vf21w
+    madday.xyzw ACC, vf02, vf14y nop
+    maddaz.xyzw ACC, vf03, vf14z nop
+    maddw.xyzw vf23, vf04, vf00w nop
+    mul.xyw vf25, vf21, vf08     nop
+    subw.z vf25, vf09, vf21      nop
+    mul.xyw vf26, vf22, vf08     nop
+    subw.z vf26, vf09, vf22      waitq
+    mulq.w vf24, vf00, Q         nop
+    mulq.xyz vf24, vf21, Q       div Q, vf00w, vf22w
+    clipw.xyz vf25, vf25         nop
+    mul.xyw vf27, vf23, vf08     nop
+    subw.z vf27, vf09, vf23      nop
+    clipw.xyz vf26, vf26         nop
+    nop                          nop
+    nop                          nop
+    clipw.xyz vf27, vf27         waitq
+    mulq.w vf28, vf00, Q         nop
+    mulq.xyz vf28, vf22, Q       div Q, vf00w, vf23w
+    nop                          lq.xyzw vf15, 0(vi05)
+    nop                          fcand vi01, 0x3ffff
+    nop                          lq.xyzw vf16, 1(vi05)
+    sub.xyz vf30, vf28, vf24     ibne vi01, vi00, skip
+    nop                          lq.xyzw vf17, 2(vi05)
+    itof0.xy vf15, vf15          waitq
+    mulq.w vf29, vf00, Q         lq.xyzw vf18, 0(vi06)
+    mulq.xyz vf29, vf23, Q       lq.xyzw vf19, 1(vi06)
+    itof0.xy vf16, vf16          lq.xyzw vf20, 2(vi06)
+    itof0.xy vf17, vf17          nop
+    mul.xy vf15, vf15, vf05      nop
+    sub.xyz vf31, vf29, vf24     nop
+    add.xyz vf24, vf24, vf07     nop
+    add.xyz vf28, vf28, vf07     nop
+    add.xyz vf29, vf29, vf07     nop
+    ; ---- back-face / zero-area: z of (o1 - o0) x (o2 - o0), positive = front-facing
+    opmula.xyz ACC, vf30, vf31   nop
+    opmsub.xyz vf30, vf31, vf30  nop
+    ftoi0.xyz vf24, vf24         nop
+    ftoi0.xyz vf28, vf28         nop
+    ftoi0.xyz vf29, vf29         nop
+    nop                          fmand vi01, vi10
+    mul.xy vf16, vf16, vf05      nop
+    mul.xy vf17, vf17, vf05      ibne vi01, vi00, skip
+    mulw.xy vf15, vf15, vf24     nop
+    ; ---- survivor: st = uv * scale * Q (Q is in the w of vf24/28/29)
+    mulw.xy vf16, vf16, vf28     ibeq vi12, vi00, nofade
+    mulw.xy vf17, vf17, vf29     mr32.z vf15, vf24
+    ; ---- distance fade of the vertex alpha: f = clamp(fade_a - fade_b * cam.z, 0, 1)
+    mulw.x vf10, vf09, vf21      nop
+    mulw.x vf11, vf09, vf22      nop
+    mulw.x vf30, vf09, vf23      nop
+    addy.x vf10, vf10, vf09      nop
+    addy.x vf11, vf11, vf09      nop
+    addy.x vf30, vf30, vf09      nop
+    maxx.x vf10, vf10, vf00      nop
+    maxx.x vf11, vf11, vf00      nop
+    maxx.x vf30, vf30, vf00      nop
+    miniw.x vf10, vf10, vf00     nop
+    miniw.x vf11, vf11, vf00     nop
+    miniw.x vf30, vf30, vf00     nop
+    itof0.w vf18, vf18           nop
+    itof0.w vf19, vf19           nop
+    itof0.w vf20, vf20           nop
+    mulx.w vf18, vf18, vf10      nop
+    mulx.w vf19, vf19, vf11      nop
+    mulx.w vf20, vf20, vf30      nop
+    ftoi0.w vf18, vf18           nop
+    ftoi0.w vf19, vf19           nop
+    ftoi0.w vf20, vf20           nop
+nofade:
+    ; xyz2 qwords: w must be 0 (bit 15 of w is the ADC flag)
+    nop                          mr32.z vf16, vf28
+    nop                          mr32.z vf17, vf29
+    nop                          mfir.w vf24, vi00
+    nop                          mfir.w vf28, vi00
+    nop                          mfir.w vf29, vi00
+    nop                          sq.xyzw vf15, 0(vi07)
+    nop                          sq.xyzw vf18, 1(vi07)
+    nop                          sq.xyzw vf24, 2(vi07)
+    nop                          sq.xyzw vf16, 3(vi07)
+    nop                          sq.xyzw vf19, 4(vi07)
+    nop                          sq.xyzw vf28, 5(vi07)
+    nop                          sq.xyzw vf17, 6(vi07)
+    nop                          sq.xyzw vf20, 7(vi07)
+    nop                          sq.xyzw vf29, 8(vi07)
+    nop                          iaddiu vi07, vi07, 9
+    nop                          iaddiu vi08, vi08, 3
+skip:
+    nop                          lq.xyzw vf12, 3(vi04)
+    nop                          lq.xyzw vf13, 4(vi04)
+    nop                          lq.xyzw vf14, 5(vi04)
+    nop                          iaddiu vi05, vi05, 3
+    itof0.xyzw vf12, vf12        iaddiu vi06, vi06, 3
+    itof0.xyzw vf13, vf13        isubiu vi03, vi03, 1
+    itof0.xyzw vf14, vf14        iaddiu vi04, vi04, 3
+    nop                          ibne vi03, vi00, tri_loop
+    mulax.xyzw ACC, vf01, vf12x  nop
+    ; ---- finish: tag (vertex count | EOP) and kick, as in vu1_world.vsm
+    nop                          sq.xyzw vf06, 0(vi09)
+    nop                          iaddiu vi11, vi08, 0x7fff
+    nop                          iaddiu vi11, vi11, 1
+    nop                          isw.x vi11, 0(vi09)
+    nop                          nop
+    nop                          xgkick vi09
+    nop                          nop
+    nop[e]                       nop
+    nop                          nop

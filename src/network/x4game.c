@@ -8,6 +8,10 @@
 #define PLAYER_WORDS 560
 #define CLIENT_WORDS 28
 #define HUD_WORDS 40
+/* Word positions in a hud element that netfields.tbl does not name: fxBirthTime, fxDecayStartTime, fxDecayDuration. */
+#define HUD_FX_BIRTH 34
+#define HUD_FX_DECAY_AT 36
+#define HUD_FX_DECAY_MS 37
 #define OBJ_WORDS 8
 #define HUD_LIST 31
 #define OP_BASELINE 3
@@ -725,6 +729,9 @@ static void show_hud(const X4Fields *f, Session *s, const uint32_t *w, uint32_t 
     e->text = (uint16_t)w[f->at[X4F_H_TEXT]];
     e->value = as_float(w[f->at[X4F_H_VALUE]]);
     e->time = (int32_t)w[f->at[X4F_H_TIME]];
+    e->fx_birth = (int32_t)w[HUD_FX_BIRTH];
+    e->fx_decay_at = (uint16_t)w[HUD_FX_DECAY_AT];
+    e->fx_decay_ms = (uint16_t)w[HUD_FX_DECAY_MS];
 }
 
 /* One of the two hud lists. *old walks the old_n elements it had before. Returns how many it has now. */

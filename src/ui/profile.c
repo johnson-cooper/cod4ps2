@@ -120,6 +120,7 @@ void profile_default_controls(Profile *p)
     p->deadzone_move = p->deadzone_look = 18;
     p->invert = p->look_curve = p->southpaw = p->button_layout = p->aim_toggle = p->sprint_toggle = 0;
     p->vibration = 1;
+    p->fix_players = p->fix_setup = p->fix_overlap = p->fix_clip = p->fix_vu1 = p->fix_lists = p->fix_sort = 1;
 }
 
 void profile_defaults(Profile *p)
@@ -140,7 +141,7 @@ static const struct { const char *name; size_t at; int lo, hi; } OPTIONS[] = {
     { "sensitivity", offsetof(Profile, sensitivity), 1, 10 },
     { "invert", offsetof(Profile, invert), 0, 1 },
     { "volume", offsetof(Profile, volume), 0, 10 },
-    { "overlay", offsetof(Profile, overlay), 0, 1 },
+    { "overlay", offsetof(Profile, overlay), 0, 3 },
     { "class", offsetof(Profile, class_choice), 0, 9 },
     { "unlockall", offsetof(Profile, unlock_all), 0, 1 },
     { "sensitivity_v", offsetof(Profile, sensitivity_v), 1, 10 },
@@ -153,6 +154,14 @@ static const struct { const char *name; size_t at; int lo, hi; } OPTIONS[] = {
     { "aim_toggle", offsetof(Profile, aim_toggle), 0, 1 },
     { "sprint_toggle", offsetof(Profile, sprint_toggle), 0, 1 },
     { "vibration", offsetof(Profile, vibration), 0, 1 },
+    { "fixplayers", offsetof(Profile, fix_players), 0, 1 },
+    { "fixsetup", offsetof(Profile, fix_setup), 0, 1 },
+    { "fixoverlap", offsetof(Profile, fix_overlap), 0, 1 },
+    { "fixclip", offsetof(Profile, fix_clip), 0, 1 },
+    { "fixvu1", offsetof(Profile, fix_vu1), 0, 1 },
+    { "fixlists", offsetof(Profile, fix_lists), 0, 1 },
+    { "fixsort", offsetof(Profile, fix_sort), 0, 1 },
+    { "bilinear", offsetof(Profile, bilinear), 0, 1 },
 };
 #define N_OPTIONS (sizeof OPTIONS / sizeof OPTIONS[0])
 

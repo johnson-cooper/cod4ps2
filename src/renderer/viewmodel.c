@@ -12,6 +12,8 @@
 #include "filesystem/fs.h"
 #include "filesystem/loader.h"
 #include "platform/gfx.h"
+#include "debug/perf.h"
+#include "renderer/vu1.h"
 
 #define VM_SCOPE 0x100u          /* on the first material: aiming looks through a full-screen scope */
 #define VM_FILE_MAX KIB(568)
@@ -149,6 +151,7 @@ static long apply_camo(const uint8_t *p, long n)
 
 static void upload(GSGLOBAL *gs)
 {
+    vu1_wait(PERF_WAIT_END);   /* the world may still be drawing */
     uint32_t at = g_vram;
     for (unsigned m = 0; m < g_nm; m++) {
         const VmMat *mt = &g_m[m];
@@ -245,7 +248,8 @@ static void clear_depth(GSGLOBAL *gs)
     gs->Test->ZTE = 1;
     gs->Test->ZTST = 1;    /* always */
     gsKit_set_test(gs, 0);
-    gsKit_prim_sprite(gs, 0.0f, 0.0f, (float)SCREEN_W, (float)SCREEN_H, 0, GS_SETREG_RGBAQ(0, 0, 0, 0, 0));
+    for (int x = 0; x < SCREEN_W; x += 32)   /* in page-friendly strips: one screen-wide sprite crosses pages on every line */
+        gsKit_prim_sprite(gs, (float)x, 0.0f, (float)(x + 32 < SCREEN_W ? x + 32 : SCREEN_W), (float)SCREEN_H, 0, GS_SETREG_RGBAQ(0, 0, 0, 0, 0));
     *gs->Test = saved;
     gsKit_set_test(gs, 0);
 }

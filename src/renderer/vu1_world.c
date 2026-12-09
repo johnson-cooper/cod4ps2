@@ -9,8 +9,10 @@
 
 #include <gsInline.h>
 
+#include "debug/perf.h"
 #include "renderer/vu1.h"
 #include "renderer/vu1_world_code.h"
+#include "renderer/vu1_world_fast_code.h"
 
 #define VU_LIGHT_GAIN 1.8f      /* the converter has no lightmaps yet: textures alone look dark next to the original, so brighten the static light */
 #define T_MAX 24u                /* triangles per VU run (fills one half of the double buffer) */
@@ -30,6 +32,16 @@ static int g_ox0, g_oy0;                  /* GS vertex coordinate of screen posi
 
 static DmaTag *g_tags;
 static QW *g_blk;
+/* Where those two are written. They are only ever written (and read by DMA), so with g_uncached the writes go through the
+ * uncached accelerated segment: gathered into bursts, with no cache line fetched first only to be overwritten. */
+static DmaTag *g_tags_w;
+static QW *g_blk_w;
+static int g_uncached;
+static unsigned g_start;                   /* first tag of the chain being built: earlier chains of the frame may still be drawing */
+static int g_skip_same;                    /* leave out GS state equal to the previous batch's */
+static uint64_t g_last_state[6];
+static int g_have_state;
+static int g_fast_code;                    /* the paired microprogram (vu1_world_fast.vsm) */
 static unsigned g_ntags, g_nblk, g_stat_tris, g_stat_chunks, g_stat_batches, g_pend_tris, g_pend_chunks, g_pend_batches;
 
 void vu1w_stats_reset(void) { g_stat_tris = g_stat_chunks = g_stat_batches = 0; }
@@ -47,6 +59,23 @@ float vu1w_static_shade(const float n[3])
     float d = -(n[0] * L[0] + n[1] * L[1] + n[2] * L[2]);   /* the cross product of the winding-normalised triangles points inward (measured: ground rendered dark) */
     if (d < 0.0f) d = 0.0f;
     return (0.62f + 0.38f * d) * 0.80f;   /* up-facing 0.80 (the old flat gain was 0.667), faces turned from the sun 0.50; depends on the world normal only, never the camera */
+}
+
+#define UCAB(p) ((void *)(((uintptr_t)(p) & 0x0FFFFFFFu) | 0x30000000u))
+
+static void write_through(void)
+{
+    g_tags_w = g_uncached && g_tags ? (DmaTag *)UCAB(g_tags) : g_tags;
+    g_blk_w = g_uncached && g_blk ? (QW *)UCAB(g_blk) : g_blk;
+}
+
+void vu1w_set_uncached(int on)
+{
+    if (on == g_uncached) return;
+    vu1_wait(PERF_WAIT_VU);
+    g_uncached = on;
+    vu1_flush_cache();
+    write_through();
 }
 
 int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
@@ -118,7 +147,8 @@ int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
             }
         }
     }
-    vu1_flush_cache();
+    vu1_flush_cache();   /* also: no cache line of the chain arrays may be left to be written back over uncached writes */
+    write_through();
 
     g_ox0 = gsKit_float_to_int_x(gs, 0.0f);
     g_oy0 = gsKit_float_to_int_y(gs, 0.0f);
@@ -134,19 +164,31 @@ static int push(uint64_t tag, uint32_t v0, uint32_t v1)
 {
     if (g_ntags >= TAG_CAP)
         return 0;
-    g_tags[g_ntags].tag = tag;
-    g_tags[g_ntags].vif[0] = v0;
-    g_tags[g_ntags].vif[1] = v1;
+    g_tags_w[g_ntags].tag = tag;
+    g_tags_w[g_ntags].vif[0] = v0;
+    g_tags_w[g_ntags].vif[1] = v1;
     g_ntags++;
     return 1;
 }
 
+void vu1w_set_skip_same(int on) { g_skip_same = on; }
+void vu1w_set_fast(int on) { g_fast_code = on; }
+
+const uint8_t *vu1w_colors(uint32_t bi) { return g_col + (size_t)g_first[bi] * 12; }
+
 void vu1w_begin(void)
 {
-    g_ntags = g_nblk = 0;
+    /* While the previous chain is drawing, the next one is written behind it; the arrays start over when nothing is in flight,
+     * or when little room is left. */
+    if (vu1_busy() && (g_ntags + TAG_CAP / 8u > TAG_CAP || g_nblk + BLK_QW * 64u > BLK_QW * MAX_BATCHES_PER_CHAIN))
+        vu1_wait(PERF_WAIT_VU);
+    if (!vu1_busy()) g_ntags = g_nblk = 0;
+    g_start = g_ntags;
+    g_have_state = 0;
     g_pend_tris = g_pend_chunks = g_pend_batches = 0;
-    const unsigned n_instr = (unsigned)sizeof vu1_world_code / 8u;
-    push(DMATAG((n_instr + 1u) / 2u, DMA_ID_REF, vu1_world_code), VIF_NOP, VIF_MPG(n_instr, 0));
+    const uint32_t *code = g_fast_code ? vu1_world_fast_code : vu1_world_code;
+    const unsigned n_instr = (unsigned)(g_fast_code ? sizeof vu1_world_fast_code : sizeof vu1_world_code) / 8u;
+    push(DMATAG((n_instr + 1u) / 2u, DMA_ID_REF, code), VIF_NOP, VIF_MPG(n_instr, 0));
     push(DMATAG(0, DMA_ID_CNT, 0), VIF_BASE(0), VIF_OFFSET(BUF_OFFSET));
     push(DMATAG(0, DMA_ID_CNT, 0), VIF_STCYCL(1, 1), VIF_NOP);
 }
@@ -196,7 +238,7 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
     const uint32_t chunks = (ntri + T_MAX - 1u) / T_MAX;
     if (g_nblk + BLK_QW > BLK_QW * MAX_BATCHES_PER_CHAIN || g_ntags + 3u + 5u * chunks + 2u > TAG_CAP)
         return 0;
-    QW *blk = &g_blk[g_nblk];
+    QW *blk = &g_blk_w[g_nblk];   /* written in address order, never read */
     g_nblk += BLK_QW;
 
     /* GS state: TEX0, TEX1, MIPTBP1, CLAMP, TEST, ALPHA as one A+D packet (tag + 6 registers). */
@@ -236,10 +278,19 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
     setv(&k[7], 1.0f / (16.0f * v->guard_px), 1.0f / (16.0f * v->guard_px), 1.0f, 1.0f);
     setv(&k[8], -m->fade_b, m->fade_a, 2.0f * v->near_z, 0.0f);
     k[9].w[0] = 0x0022u;   /* reject: MAC flags Sz (back-facing) or Zz (degenerate / padding) of the screen-space cross z */
-    k[9].w[1] = k[9].w[2] = k[9].w[3] = 0;
+    k[9].w[1] = m->fade_a != 1.0f || m->fade_b != 0.0f;   /* v2 only: work out the distance fade */
+    k[9].w[2] = k[9].w[3] = 0;
 
-    push(DMATAG(0, DMA_ID_CNT, 0), VIF_FLUSH, VIF_NOP);   /* previous batch fully drawn before state changes */
-    push(DMATAG(7, DMA_ID_REF, blk), VIF_NOP, VIF_DIRECT(7));
+    const uint64_t state[6] = { m->tex0, m->tex1, m->clamp, m->test, m->alpha, m->miptbp1 };
+    if (g_skip_same && g_have_state && !memcmp(state, g_last_state, sizeof state)) {
+        /* The GS is already set up: only the microprogram has to be done before its constants change, not the drawing. */
+        push(DMATAG(0, DMA_ID_CNT, 0), VIF_FLUSHE, VIF_NOP);
+    } else {
+        push(DMATAG(0, DMA_ID_CNT, 0), VIF_FLUSH, VIF_NOP);   /* previous batch fully drawn before state changes */
+        push(DMATAG(7, DMA_ID_REF, blk), VIF_NOP, VIF_DIRECT(7));
+        memcpy(g_last_state, state, sizeof state);
+        g_have_state = 1;
+    }
     push(DMATAG(10, DMA_ID_REF, &blk[7]), VIF_STCYCL(1, 1), VIF_UNPACK(VIF_FMT_V4_32, 10, CONST_ADDR, 0, 0));
 
     const uint8_t *pp = g_pos + (size_t)g_first[bi] * 24, *pu = g_uv + (size_t)g_first[bi] * 12, *pc = g_col + (size_t)g_first[bi] * 12;
@@ -260,15 +311,17 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
 
 unsigned vu1w_submit(void)
 {
-    if (g_pend_batches == 0)
+    if (g_pend_batches == 0) {
+        g_ntags = g_start;
         return 0;
+    }
     push(DMATAG(0, DMA_ID_END, 0), VIF_FLUSHE, VIF_NOP);
-    vu1_send(g_tags, g_ntags);
+    vu1_kick(g_tags + g_start);
     g_stat_tris += g_pend_tris;
     g_stat_chunks += g_pend_chunks;
     g_stat_batches += g_pend_batches;
     unsigned n = g_pend_tris;
-    g_ntags = g_nblk = 0;
+    g_start = g_ntags;
     g_pend_tris = g_pend_chunks = g_pend_batches = 0;
     return n;
 }

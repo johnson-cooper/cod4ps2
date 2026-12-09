@@ -265,6 +265,26 @@ static unsigned draw_one(GSGLOBAL *gs, const SceneView *v, const PlayerPose *p, 
     return sent;
 }
 
+/* A sphere around the body in any pose (centre 32 in above the feet, radius 70 in) against the view. *depth: along the view. */
+static int in_view(const SceneView *v, const float origin[3], float *depth)
+{
+    const float d[3] = { origin[0] * PL_UNIT - v->pos[0], (origin[2] + 32.0f) * PL_UNIT - v->pos[1], origin[1] * PL_UNIT - v->pos[2] };
+    const float z = d[0] * v->fwd[0] + d[1] * v->fwd[1] + d[2] * v->fwd[2];
+    const float x = d[0] * v->right[0] + d[1] * v->right[1] + d[2] * v->right[2];
+    const float y = d[0] * v->up[0] + d[1] * v->up[1] + d[2] * v->up[2];
+    const float r = 70.0f * PL_UNIT;
+    *depth = z;
+    return !(z < -r || fabsf(x) > fmaxf(z, 0.0f) * (SCREEN_W * 0.5f) / v->fx + 1.5f * r || fabsf(y) > fmaxf(z, 0.0f) * (SCREEN_H * 0.5f) / v->fy + 1.5f * r);
+}
+
+int players_in_view(const Camera *c, const float origin[3])
+{
+    SceneView v;
+    float z;
+    scene_view(c, &v);
+    return in_view(&v, origin, &z);
+}
+
 unsigned players_draw(GSGLOBAL *gs, const Camera *c, const PlayerPose *p, unsigned n, uint8_t *drawn)
 {
     memset(drawn, 0, n);
@@ -275,13 +295,8 @@ unsigned players_draw(GSGLOBAL *gs, const Camera *c, const PlayerPose *p, unsign
     unsigned order[PL_MAX_DRAW], m = 0;
     float depth[PL_MAX_DRAW];
     for (unsigned i = 0; i < n; i++) {
-        /* a sphere around the body in any pose: centre 32 in above the feet, radius 70 in */
-        const float d[3] = { p[i].origin[0] * PL_UNIT - v.pos[0], (p[i].origin[2] + 32.0f) * PL_UNIT - v.pos[1], p[i].origin[1] * PL_UNIT - v.pos[2] };
-        const float z = d[0] * v.fwd[0] + d[1] * v.fwd[1] + d[2] * v.fwd[2];
-        const float x = d[0] * v.right[0] + d[1] * v.right[1] + d[2] * v.right[2];
-        const float y = d[0] * v.up[0] + d[1] * v.up[1] + d[2] * v.up[2];
-        const float r = 70.0f * PL_UNIT;
-        if (z < -r || fabsf(x) > fmaxf(z, 0.0f) * (SCREEN_W * 0.5f) / v.fx + 1.5f * r || fabsf(y) > fmaxf(z, 0.0f) * (SCREEN_H * 0.5f) / v.fy + 1.5f * r) {
+        float z;
+        if (!in_view(&v, p[i].origin, &z)) {
             drawn[i] = 1;   /* not in view */
             continue;
         }

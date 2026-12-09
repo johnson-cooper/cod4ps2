@@ -38,4 +38,43 @@ The log line `world: ... ms (cull, chain, clip xform, clip tri, props)` (every 3
 
 ## 2026-12-08: bilinear instead of trilinear mip filtering (tried, not adopted)
 
-A test ELF sampled one mip level instead of blending two on the VU1 world path. The maintainer reported that it seemed to run worse on a PS2 Slim; no frame times were recorded and the cause is not known. Trilinear filtering stays.
+A test ELF sampled one mip level instead of blending two on the VU1 world path. The maintainer reported that it seemed to run worse on a PS2 Slim; no frame times were recorded and the cause is not known. Trilinear filtering stays the default.
+
+Same day, later: both are now a menu choice (OPTIONS, TEXTURE FILTER), so that they can be compared in one spot on a console. It applies to the mip-mapped world and props; players, the weapon and the near-plane fallback path are unchanged.
+
+## 2026-12-08: timing panel and first console breakdown
+
+Console, from the maintainer's photo of the full overlay (build 0.0.3, so before occlusion culling; mp_crossfire, indoor; some digits blurred): 15.5 FPS, 64.5 ms a frame, 58.1 ms scene phase, of which about 27.7 ms EE waiting for VU1, 6.0 clip transform, 2.7 cull, 2.2 clip triangles.
+
+The code shows that the EE, VU1 and GS largely take turns: `vu1_send` waits until VU1 and the GIF are idle after every pass, and each world batch starts with a VIF `FLUSH`. Which of VU1 and the GS fills that wait is not yet known.
+
+`DEBUG OVERLAY` now has four settings. `FULL` is the old overlay. `TIMING` shows milliseconds per part, averaged over 60 frames. `NO PIXELS` is the same panel with the scene scissored to 2 x 2 pixels: VU1 and the GS receive the same triangles but fill almost nothing, so a large drop in `WAIT VU` means pixel filling is the limit, and little change means VU1 or geometry transfer is. In both timing settings the solid-batch limit stops adapting, so that two readings compare the same work; it stays wherever it was when the setting was chosen. `NO PIXELS` is never restored at boot.
+
+Also changed, with an unchanged picture in one PCSX2 pose: the weapon's depth clear is drawn in 32-pixel strips (not exercised by that capture, which has no weapon) and the HUD's side lookup no longer searches the server strings for every icon. Neither effect has been measured.
+
+## 2026-12-08: five speed fixes (not yet timed on a console)
+
+The first `TIMING` reading from the maintainer's console (0.0.6-dev, outdoor view in a match, not a controlled pose): 67.3 ms a frame, 14.9 FPS; world 39.7 of which 26.4 waiting for VU1; clipping 5.8, chain building 3.3; **player visibility checks 16.9** although no player was drawn; vertical sync wait 5.7. The cache flush read 0.0, so it was left alone.
+
+Five fixes, each with a switch in `OPTIONS` (all on by default; the panel's first line shows them as five digits):
+
+1. **Players.** Players that `players_draw` would reject as off screen are no longer line-checked, and the remaining checks run a line at a time while the EE waits for VU1. `TRACE a(b)` shows the total and the part done inside the wait.
+2. **Setup.** Solid batches are grouped by material within runs of 96 of the nearest-first list; a batch with the same GS state as the previous one sends no state packet and waits only for the microprogram (`FLUSHE`), not for its drawing (`FLUSH`). In one PCSX2 view of mp_crossfire, 712 of 1,026 solid batches then followed one of the same material, against 52 before. The screen clear uses 32-pixel columns.
+3. **Overlap.** `vu1_send` is split into kick and wait. The next pass's chain is built behind the one in flight, and the wait for the last one happens after players, weapon and HUD have been queued (`END` on the panel). Anything that sends to the GS by another path waits first.
+4. **Clipping.** The EE path uses the colours built at load, clips only against planes that a corner is outside, and works out texture coordinates only for corners it uses.
+5. **VU1.** `vu1_world_fast.vsm` does the same arithmetic with paired instructions and skips the fade for batches without one: 134 instruction pairs against 150, and by count about half the cycles for a kept triangle. This is a count from the source, not a measurement.
+
+Checked in PCSX2: with every switch off, one view matched 0.0.5 pixel for pixel. Over nine views on mp_crossfire, mp_strike, mp_convoy and mp_citystreets, fix 5 alone changed no pixel; with all five on, at most 78 pixels in a view differed by more than one colour step. A stand-in test of 24 players gave the same picture with fix 1 on and off. A short match on a local server (spawn, weapon switch, firing) ran with all five on without a VU1 timeout.
+
+What PCSX2 can and cannot say: it shows whether the picture changed. It does not time the EE, VU1 or GS reliably, and it does not model the ordering and cache behaviour a console may show for fixes 3 and 5. No speed figure is claimed for any of these.
+
+Not done from the research: keeping a second chain so that whole frames overlap (does not fit the tight maps' memory), triangle strips (converter and microprogram work), VU0 for the clip path's transforms.
+
+Console, all five fixes on, NO PIXELS (maintainer photo, mp_crossfire in a match, one digit of the frame time unreadable): 19.5 FPS; logic 3.0, world 30.5 (cull 1.6, chain 5.8, clip 4.8, props 1.2, other 5.1, waiting for VU1 8.5), gun 1.9, HUD 1.3, vertical sync wait 14.0, 1,198 batches. Player checks 3.2, all inside the waits. There is no reading with the fixes off from the same spot, so the gain is not quantified.
+
+## 2026-12-08: draw lists and sorting (switches 6 and 7, not yet timed)
+
+6. **Lists.** The DMA tags and per-batch blocks of the world chain are written through the uncached accelerated segment, so that no cache line is fetched only to be overwritten. The vector maths stays on the EE FPU: moving it to VU0 was left out, as it would change results in the last bits and the memory writes are the part expected to cost most.
+7. **Sorting.** Materials are grouped in one pass (chains per material) instead of an insertion sort, and a material's GS setup is worked out once per run of its batches.
+
+PCSX2 does not model the data cache, so it cannot show the gain of 6, nor a coherency mistake in it: only a console can.

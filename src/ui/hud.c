@@ -74,8 +74,13 @@ static void centre_text(GSGLOBAL *gs, int font, int centre, int y, u64 rgba, con
  * Arab. ally is 1 for the allied side. */
 static void side(const Session *s, int ally, const char **icon, const char **name)
 {
-    int british = 0;
-    for (unsigned i = 0; i < 512u && !british; i++) british = strstr(s->loc[i], "SAS_NAME") != NULL || strstr(s->loc[i], "SAS_WIN") != NULL;
+    /* a search of up to 512 strings: done now and then, not for every icon of every frame (it changes with the level) */
+    static int british;
+    static unsigned age;
+    if ((age++ & 63u) == 0u) {
+        british = 0;
+        for (unsigned i = 0; i < 512u && !british; i++) british = strstr(s->loc[i], "SAS_NAME") != NULL || strstr(s->loc[i], "SAS_WIN") != NULL;
+    }
     if (ally) { *icon = british ? "team:sas" : "team:allies"; *name = british ? "S.A.S." : "Marines"; }
     else { *icon = british ? "team:russian" : "team:axis"; *name = british ? "Spetsnaz" : "OpFor"; }
 }

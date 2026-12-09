@@ -25,7 +25,7 @@
 - Static-model collision is not exported yet; the pack has model placements only.
 - `iw3mp.exe` is only fingerprinted (size + crc32), not matched to a known-1.7 list. `mp_shipment.ff` does decode with the v5 fastfile reader.
 - The C loader validates a pack the converter wrote; it is exercised in PCSX2 only (not on hardware). The golden check covers `point_contents`, not traces or player movement.
-- The golden file is read into the map arena at boot (375 KB) purely as a test; it is not needed for play and must be dropped from shipping builds.
+- The golden check is a development test and is off since 2026-12-08: the `.points` file is read and checked on a map load only when `cod4ps2/selftest.txt` exists. The golden results noted below were taken with it on.
 - `lb_node` 0 is a null node by convention; the converter validator and the C loader both skip the offset check for it (reachable splits must advance).
 
 ## VU1 world path (Milestone 3, in progress)
@@ -466,3 +466,20 @@ The CONTROLS menu now holds the settings (sensitivity per axis and while aiming,
 ## HUD (2026-12-08)
 
 - The compass strip and the picture of the held weapon are no longer drawn, at the maintainer's request. The weapon's name, rounds and grenade icons stay, as do the weapon icons in the kill feed. Built only: not yet seen on screen.
+
+## Speed fixes (2026-12-08)
+
+The five switches under `OPTIONS` are untested on hardware. If the picture breaks or the game stops on a console, turn them off one at a time; `FIX 3 OVERLAP` and `FIX 5 VU1` change timing-sensitive code. Seen in PCSX2 with the fixes on:
+
+- `FIX 2 SETUP` draws solid surfaces in a different order, so where two lie at the same depth far away, the other one can win (at most 78 pixels in any of nine test views on four maps).
+- `FIX 4 CLIPPING` shades near-wall triangles from the stored colours, which differ by one step of 16-bit colour from what the EE computed before; they now match the neighbouring VU1-drawn triangles.
+
+## Server announcements (2026-12-08)
+
+Announcements the server writes with the pulse effect (kill streak earned, opening lines) are removed by their decay times, and after three seconds at most. The letter-by-letter typing of the effect is not drawn. The server was seen sending the decay times (PCSX2, local server), and the stock scripts use this effect for kill streak notices, but a kill streak was not earned in a test: the removal itself has not been seen on screen.
+
+`FIX 6 LISTS` writes memory past the cache, which an emulator does not model: if a console shows flickering or broken world geometry or stops, turn it off first.
+
+## Map loading on joining (2026-12-08)
+
+The server's level is loaded when the first updates of the match arrive, before a class is chosen, behind a LOADING notice. Nothing is drawn or sent while it loads. PCSX2 only.

@@ -8,6 +8,7 @@
 #include <kernel.h>
 
 #include "core/common.h"
+#include "debug/perf.h"
 #include "renderer/vu1_selftest_code.h"
 
 #define REG32(a) (*(volatile uint32_t *)(a))
@@ -26,6 +27,9 @@
 #define WAIT_CYCLES (EE_HZ / 10u)   /* 100 ms: a chain takes a few milliseconds */
 
 static char g_fault[48];
+static int (*g_idle)(void);
+
+void vu1_set_idle_work(int (*fn)(void)) { g_idle = fn; }
 
 const char *vu1_fault(void) { return g_fault[0] ? g_fault : NULL; }
 
@@ -62,6 +66,10 @@ static int wait_idle(void)
         int gif_busy = ((REG32(GIF_STAT_ADDR) >> 10) & 0x3u) != 0;          /* APATH */
         if (!dma_busy && !fifo && !vu_busy && !vif_busy && !gif_busy)
             return 1;
+        if (g_idle) {   /* one small piece of other work, then look again */
+            const uint32_t w0 = ee_cycles();
+            if (g_idle()) perf_add(PERF_IN_WAIT, ee_cycles() - w0);
+        }
     } while (ee_cycles() - t0 < WAIT_CYCLES);
     snprintf(g_fault, sizeof g_fault, "VU1 STOP V%08lX C%08lX P%lX D%03lX", (unsigned long)REG32(VIF1_STAT), (unsigned long)REG32(VIF1_CODE),
              (unsigned long)(vpu_stat() & 0xfffu), (unsigned long)(REG32(D1_CHCR) & 0xfffu));
@@ -76,20 +84,45 @@ static int wait_idle(void)
     return 0;
 }
 
-int vu1_send(const DmaTag *chain, unsigned n_tags)
+static int g_busy;
+
+int vu1_busy(void) { return g_busy; }
+
+int vu1_wait(int perf_slot)
 {
-    (void)n_tags;
-    if (g_fault[0]) return 0;
+    if (!g_busy) return !g_fault[0];
+    g_busy = 0;
+    const uint32_t t0 = ee_cycles(), worked = perf_pending(PERF_IN_WAIT);
+    const int ok = wait_idle();
+    perf_add(perf_slot, ee_cycles() - t0 - (perf_pending(PERF_IN_WAIT) - worked));   /* only the time spent doing nothing */
+    return ok;
+}
+
+void vu1_kick(const DmaTag *chain)
+{
+    vu1_wait(PERF_WAIT_VU);
+    if (g_fault[0]) return;
     const uint32_t t0 = ee_cycles();
     while ((REG32(D2_CHCR) & 0x100u) && ee_cycles() - t0 < WAIT_CYCLES) {}   /* gsKit's GIF DMA must have drained first */
+    const uint32_t t1 = ee_cycles();
     vu1_flush_cache();
+    const uint32_t t2 = ee_cycles();
+    perf_add(PERF_WAIT_DMA, t1 - t0);
+    perf_add(PERF_FLUSH, t2 - t1);
     __asm__ volatile("sync.l" ::: "memory");
     REG32(D1_QWC) = 0;
     REG32(D1_TADR) = (uint32_t)chain & 0x0FFFFFFFu;
     __asm__ volatile("sync.l" ::: "memory");
     REG32(D1_CHCR) = 0x145;   /* from memory, source chain, TTE (tags carry VIFcodes), STR */
     __asm__ volatile("sync.l" ::: "memory");
-    return wait_idle();
+    g_busy = 1;
+}
+
+int vu1_send(const DmaTag *chain, unsigned n_tags)
+{
+    (void)n_tags;
+    vu1_kick(chain);
+    return vu1_wait(PERF_WAIT_VU);
 }
 
 /* ------------------------------------------------------------------ stage 1 */

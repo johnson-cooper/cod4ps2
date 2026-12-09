@@ -20,7 +20,9 @@
 #define SESSION_REDUNDANT 3  /* usercmds per client message (the newest plus repeats) */
 
 /* usercmd_t as the wire carries it (sim::pm::UserCmd). angles are 16-bit fixed point (360 / 65536 degrees). */
-struct SessHud { uint8_t kind, align_org, align_screen, color[4]; uint16_t text, label; float x, y, z, font_scale, value; int32_t time; };
+struct SessHud { uint8_t kind, align_org, align_screen, color[4]; uint16_t text, label; float x, y, z, font_scale, value; int32_t time;
+    /* the scripts' "pulse" effect: written at fx_birth (server ms, 0 none), gone fx_decay_at + fx_decay_ms later */
+    int32_t fx_birth; uint16_t fx_decay_at, fx_decay_ms; };
 
 /* what: 1 a missile in flight, 2 an explosion event (acted on once per num and seq), 3 a standing smoke cloud.
  * start is the server time a smoke cloud went off. */

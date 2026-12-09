@@ -222,7 +222,7 @@ int menu_take_dirty(void)
     return d;
 }
 
-enum { OPT_VOLUME = 0, OPT_OVERLAY, OPT_UNLOCK, OPT_NAME, OPT_COUNT };
+enum { OPT_VOLUME = 0, OPT_OVERLAY, OPT_FILTER, OPT_FIX, OPT_FIX_LAST = OPT_FIX + 6, OPT_UNLOCK, OPT_NAME, OPT_COUNT };
 enum { CTL_SENS_H = 0, CTL_SENS_V, CTL_SENS_ADS, CTL_INVERT, CTL_CURVE, CTL_DZ_MOVE, CTL_DZ_LOOK, CTL_STICKS, CTL_BUTTONS,
        CTL_AIM, CTL_SPRINT, CTL_VIBRATION, CTL_SHOW, CTL_RESET, CTL_COUNT };
 static const char *const CURVE_NAMES[CURVE_COUNT] = { "LINEAR", "SMOOTH", "PRECISE" };
@@ -324,10 +324,20 @@ static void address_input(unsigned p, MenuResult *r)
 static int bounded(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static int cycled(int v, int step, int n) { return (v + step + n) % n; }
 
+static const char *const FIX_NAMES[7] = { "PLAYERS", "SETUP", "OVERLAP", "CLIPPING", "VU1", "LISTS", "SORTING" };
+
+static int *fix_value(int f)
+{
+    int *const at[7] = { &g_pf->fix_players, &g_pf->fix_setup, &g_pf->fix_overlap, &g_pf->fix_clip, &g_pf->fix_vu1, &g_pf->fix_lists, &g_pf->fix_sort };
+    return at[f];
+}
+
 static void option_step(int row, int step)
 {
     if (row == OPT_VOLUME) g_pf->volume = bounded(g_pf->volume + step, 0, 10);
-    else if (row == OPT_OVERLAY) g_pf->overlay = !g_pf->overlay;
+    else if (row == OPT_OVERLAY) g_pf->overlay = cycled(g_pf->overlay, step ? step : 1, 4);
+    else if (row == OPT_FILTER) g_pf->bilinear = !g_pf->bilinear;
+    else if (row >= OPT_FIX && row <= OPT_FIX_LAST) { int *f = fix_value(row - OPT_FIX); *f = !*f; }
     else if (row == OPT_UNLOCK) g_pf->unlock_all = !g_pf->unlock_all;
     else return;
     g_dirty = 1;
@@ -566,10 +576,15 @@ void menu_draw(GSGLOBAL *gs)
     case S_OPTIONS: {
         char rows[OPT_COUNT][48];
         snprintf(rows[OPT_VOLUME], sizeof rows[0], "SOUND VOLUME       %d", g_pf->volume);
-        snprintf(rows[OPT_OVERLAY], sizeof rows[0], "DEBUG OVERLAY      %s", g_pf->overlay ? "ON" : "OFF");
+        {
+            static const char *const names[4] = { "OFF", "FULL", "TIMING", "NO PIXELS" };
+            snprintf(rows[OPT_OVERLAY], sizeof rows[0], "DEBUG OVERLAY      %s", names[g_pf->overlay & 3]);
+        }
+        snprintf(rows[OPT_FILTER], sizeof rows[0], "TEXTURE FILTER     %s", g_pf->bilinear ? "BILINEAR" : "TRILINEAR");
+        for (int f = 0; f <= OPT_FIX_LAST - OPT_FIX; f++) snprintf(rows[OPT_FIX + f], sizeof rows[0], "FIX %d %-12s %s", f + 1, FIX_NAMES[f], *fix_value(f) ? "ON" : "OFF");
         snprintf(rows[OPT_UNLOCK], sizeof rows[0], "UNLOCK ALL         %s", g_pf->unlock_all ? "ON" : "OFF");
         snprintf(rows[OPT_NAME], sizeof rows[0], "PLAYER NAME        %s", g_pf->name);
-        for (int i = 0; i < OPT_COUNT; i++) text(40, 100 + i * 28, i == OPT_NAME ? 1 : 2, i == cur ? GOLD : WHITE, rows[i]);
+        for (int i = 0; i < OPT_COUNT; i++) text(40, 84 + i * 24, i == OPT_NAME ? 1 : 2, i == cur ? GOLD : WHITE, rows[i]);
         help = cur == OPT_NAME ? "X EDIT NAME   O BACK" : "LEFT/RIGHT CHANGE   O BACK";
         break;
     }

@@ -88,3 +88,7 @@ Embedded unchanged from the PS2Build packages: iomanX, fileXio, sio2man, padman,
 ## Precalculated occlusion (2026-12-08)
 
 `tools/asset_converter/src/pvs.rs` is this project's own code: a software depth buffer over the exported render mesh, the general "potentially visible set by sampling" technique. No code was taken from other projects, and the game's own visibility data is not used (the maps carry no usable set).
+
+## Speed fixes (2026-12-08)
+
+No external code was used. The pipeline rules behind `vu1_world_fast.vsm` (register interlocks, the delay of Q and of the flag registers, branch hazards) are those described in public hardware documentation such as ps2tek (https://psi-rockin.github.io/ps2tek/).

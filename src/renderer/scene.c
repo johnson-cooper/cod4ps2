@@ -12,6 +12,7 @@
 #include "core/common.h"
 #include "memory/arena.h"
 #include "platform/gfx.h"
+#include "debug/perf.h"
 #include "renderer/vu1.h"
 #include "core/look.h"
 #include "renderer/vu1_world.h"
@@ -416,6 +417,8 @@ static unsigned g_tex_resident, g_tex_total, g_tex_vram;
 static int g_vu_ok;           /* VU1 world path initialised */
 static uint32_t g_cyc_vu;     /* EE cycles spent submitting / waiting for VU1 chains during the current world_draw */
 static int g_tour_on = 1;
+static int g_fix_setup = 1, g_fix_overlap = 1, g_fix_clip = 1, g_fix_vu1 = 1, g_fix_sort = 1;
+static int g_bilinear;   /* sample the nearest mip level only, instead of blending the two around it */
 static float g_tour_t;
 static unsigned g_tour_i;
 
@@ -775,7 +778,57 @@ static void sort_by_key(Vis *v, Vis *tmp, unsigned n)
     }
 }
 
-static unsigned outcode(const CV *p, const View *v)
+/* Solid surfaces: within each run of the nearest-first list, those of one material are put together, so that the GS keeps its
+ * texture and state from one to the next. The depth test makes the picture independent of the order. */
+#define GROUP_RUN 96u
+static void group_materials(Vis *v, unsigned n, const Rms *r)
+{
+    for (unsigned at = 0; at < n; at += GROUP_RUN) {
+        const unsigned end = at + GROUP_RUN < n ? at + GROUP_RUN : n;
+        uint16_t mat[GROUP_RUN];
+        mat[0] = r->batches[v[at].batch].material;
+        for (unsigned i = at + 1; i < end; i++) {
+            const Vis x = v[i];
+            const uint16_t m = r->batches[x.batch].material;
+            unsigned j = i;
+            while (j > at && mat[j - 1u - at] > m) { v[j] = v[j - 1u]; mat[j - at] = mat[j - 1u - at]; j--; }
+            v[j] = x;
+            mat[j - at] = m;
+        }
+    }
+}
+
+/* The same grouping in one pass: each batch is chained to the previous one of its material in the run, and the chains are
+ * written out in the order the materials first appear (which also stays nearer to nearest-first). A material that shares a
+ * table entry with another one is only grouped less well. */
+static void group_materials_chained(Vis *v, unsigned n, const Rms *r)
+{
+    static uint8_t last[256];   /* per material (low bits): its latest position in the run; checked before it is believed */
+    for (unsigned at = 0; at < n; at += GROUP_RUN) {
+        const unsigned len = n - at < GROUP_RUN ? n - at : GROUP_RUN;
+        Vis run[GROUP_RUN];
+        uint16_t mat[GROUP_RUN];
+        uint8_t next[GROUP_RUN], head[GROUP_RUN];
+        unsigned heads = 0;
+        for (unsigned i = 0; i < len; i++) {
+            run[i] = v[at + i];
+            const uint16_t m = r->batches[run[i].batch].material;
+            const unsigned j = last[m & 255u];
+            mat[i] = m;
+            next[i] = 0;   /* 0 ends a chain: position 0 can only start one */
+            if (j < i && mat[j] == m) next[j] = (uint8_t)i;
+            else head[heads++] = (uint8_t)i;
+            last[m & 255u] = (uint8_t)i;
+        }
+        unsigned o = at;
+        for (unsigned h = 0; h < heads; h++) {
+            unsigned i = head[h];
+            do { v[o++] = run[i]; i = next[i]; } while (i);
+        }
+    }
+}
+
+static inline unsigned outcode(const CV *p, const View *v)
 {
     unsigned o = 0;
     if (p->z < NEAR_Z) o |= 1;
@@ -819,14 +872,17 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
     /* With violators_only, mark each vertex the VU1 would reject, once: most triangles have none and are skipped at once. */
     const float lim_x = 1400.0f * 1.005f * 0.995f / v.fx, lim_y = 1400.0f * 1.005f * 0.995f / v.fy;
     unsigned violating = 0;
+    const int uv_later = g_fix_clip && violators_only;   /* texture coordinates only for the corners of what is clipped */
     for (unsigned i = 0; i < b->n_verts; i++) {
         const float px = bv[i].p[0], py = bv[i].p[1], pz = bv[i].p[2];
         float *o = &g_tv[5 * i];
         o[0] = tx[0] + px * mx[0][0] + py * mx[0][1] + pz * mx[0][2];
         o[1] = tx[1] + px * mx[1][0] + py * mx[1][1] + pz * mx[1][2];
         o[2] = tx[2] + px * mx[2][0] + py * mx[2][1] + pz * mx[2][2];
-        o[3] = bv[i].uv[0] * b->uv_scale[0];
-        o[4] = bv[i].uv[1] * b->uv_scale[1];
+        if (!uv_later) {
+            o[3] = bv[i].uv[0] * b->uv_scale[0];
+            o[4] = bv[i].uv[1] * b->uv_scale[1];
+        }
         if (violators_only) {
             const unsigned out = o[2] < NEAR_Z * 1.005f || fabsf(o[0]) > lim_x * o[2] || fabsf(o[1]) > lim_y * o[2];
             const CV p = { o[0], o[1], o[2], 0.0f, 0.0f };
@@ -840,6 +896,8 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
     const uint32_t c_b = ee_cycles();
     g_cyc_xform += c_b - c_a;
 
+    /* The VU1 path's colours were worked out at load, with the same light: the EE need not do it again for what it clips. */
+    const uint8_t *baked = g_fix_clip && violators_only ? vu1w_colors((uint32_t)(b - r->batches)) : NULL;
     unsigned nstq = 0;
     for (unsigned t = 0; t < (violators_only && !violating ? 0u : ntri); t++) {
         if (*budget == 0) {
@@ -858,7 +916,7 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
         CV p[3];
         for (int k = 0; k < 3; k++) {
             const float *o = &g_tv[5 * id[k]];
-            p[k] = (CV){ o[0], o[1], o[2], o[3], o[4] };
+            p[k] = (CV){ o[0], o[1], o[2], uv_later ? bv[id[k]].uv[0] * b->uv_scale[0] : o[3], uv_later ? bv[id[k]].uv[1] * b->uv_scale[1] : o[4] };
         }
         unsigned o0 = outcode(&p[0], &v), o1 = outcode(&p[1], &v), o2 = outcode(&p[2], &v);
         if (o0 & o1 & o2)
@@ -877,8 +935,8 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
             st->w_tris_backface++;
             continue;
         }
-        int shade256;
-        {   /* the same view-independent light as the VU1 path (world normal from the quantised positions), so the two paths match */
+        int shade256 = 0;
+        if (!baked || !tex) {   /* the same view-independent light as the VU1 path (world normal from the quantised positions), so the two paths match */
             const RmsVert *q0 = &bv[id[0]], *q1 = &bv[id[1]], *q2 = &bv[id[2]];
             float a3[3], c3w[3], wn[3];
             for (int k = 0; k < 3; k++) { a3[k] = (q1->p[k] - q0->p[k]) * ext[k]; c3w[k] = (q2->p[k] - q0->p[k]) * ext[k]; }
@@ -892,7 +950,9 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
         int n = 3;
         memcpy(a, p, sizeof p);
         if ((o0 | o1 | o2) != 0) {
+            const unsigned planes = g_fix_clip ? o0 | o1 | o2 : 31u;   /* a plane no corner is outside cuts nothing */
             for (int plane = 0; plane < 5 && n > 0; plane++) {
+                if (!(planes & (1u << plane))) continue;
                 n = clip_plane(a, n, bb, plane, &v);
                 memcpy(a, bb, sizeof(CV) * (size_t)n);
             }
@@ -919,6 +979,11 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
             const int gouraud = (o0 | o1 | o2) == 0;
             uint8_t tr_[3], tg_[3], tb_[3];
             for (int k = 0; k < 3; k++) {
+                if (baked) {
+                    const uint8_t *c3 = baked + 12u * t + 4u * (gouraud ? (unsigned)k : 0u);
+                    tr_[k] = c3[0]; tg_[k] = c3[1]; tb_[k] = c3[2];
+                    continue;
+                }
                 const uint8_t *c3 = gouraud ? bv[id[k]].c : vc;
                 int cr = (c3[0] * shade256) >> 9, cg = (c3[1] * shade256) >> 9, cb = (c3[2] * shade256) >> 9;   /* tint x shade x 0.5, 0..0x80 */
                 tr_[k] = (uint8_t)(cr > 255 ? 255 : cr); tg_[k] = (uint8_t)(cg > 255 ? 255 : cg); tb_[k] = (uint8_t)(cb > 255 ? 255 : cb);
@@ -993,7 +1058,7 @@ static void vu_mat(const GSGLOBAL *gs, const GSTEXTURE *t, unsigned mat, float f
         int k16 = (int)(16.0f * (g_mip_dens[mat] - s_log2fx) + 4096.5f) - 4096;
         if (k16 < -2048) k16 = -2048;
         if (k16 > 2047) k16 = 2047;
-        m->tex1 = GS_SETREG_TEX1(0, g_mip_n[mat], 1, 5, 0, 0, k16 & 0xFFF);
+        m->tex1 = GS_SETREG_TEX1(0, g_mip_n[mat], 1, g_bilinear ? 4 : 5, 0, 0, k16 & 0xFFF);   /* MMIN: 4 bilinear, 5 trilinear */
     } else {
         m->tex1 = GS_SETREG_TEX1(1, 0, 1, 1, 0, 0, 0);
     }
@@ -1158,10 +1223,30 @@ static View prop_view(const View *v, const RmsInst *in)
     return out;
 }
 
+/* EE cycles this frame spent inside vu1_send, so that the parts that can overflow a chain do not count them twice. */
+static uint32_t send_cycles(void) { return perf_pending(PERF_WAIT_DMA) + perf_pending(PERF_FLUSH) + perf_pending(PERF_WAIT_VU); }
+
+/* Sends what has been queued for the EE's triangles and then the VU1 chain, once the chain before it has been drawn. */
+static void chain_send(GSGLOBAL *gs)
+{
+    vu1_wait(PERF_WAIT_VU);
+    gsKit_queue_exec(gs);
+    vu1w_submit();
+    if (!g_fix_overlap) vu1_wait(PERF_WAIT_VU);
+}
+
+/* The chain being built is full: send it, wait for it, and start another from the beginning. */
+static void chain_next(GSGLOBAL *gs)
+{
+    chain_send(gs);
+    vu1_wait(PERF_WAIT_VU);
+    vu1w_begin();
+}
+
 /* The selected props' surfaces of one draw class, into the pass's VU1 chain. */
 static void props_pass(GSGLOBAL *gs, const View *v, const Rms *r, SceneStats *st, int cls, unsigned *ee_budget)
 {
-    const uint32_t t0 = ee_cycles();
+    const uint32_t t0 = ee_cycles(), clip0 = g_cyc_xform + g_cyc_tri, sent0 = send_cycles();
     for (unsigned k = 0; k < g_npsel; k++) {
         const RmsInst *in = &r->inst[g_pvis[k].batch];
         const RmsProp *p = &r->props[in->model];
@@ -1184,9 +1269,7 @@ static void props_pass(GSGLOBAL *gs, const View *v, const Rms *r, SceneStats *st
                 else if (mf & RMS_MF_ADD) vm.alpha = GS_SETREG_ALPHA(0, 2, 2, 1, (unsigned)(128.0f * level));
             }
             if (!vu1w_add_batch(&vv, r, bi, &vm)) {   /* the chain is full: draw it and start another */
-                gsKit_queue_exec(gs);
-                vu1w_submit();
-                vu1w_begin();
+                chain_next(gs);
                 if (!vu1w_add_batch(&vv, r, bi, &vm)) continue;
             }
             if (!vu1w_batch_safe(&vv, bt) && *ee_budget) {
@@ -1196,7 +1279,7 @@ static void props_pass(GSGLOBAL *gs, const View *v, const Rms *r, SceneStats *st
             }
         }
     }
-    g_prop_cyc += ee_cycles() - t0;
+    g_prop_cyc += ee_cycles() - t0 - (g_cyc_xform + g_cyc_tri - clip0) - (send_cycles() - sent0);   /* those are shown on their own */
 }
 
 static int cull_cmp(const void *a, const void *b)
@@ -1344,6 +1427,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
     st->w_batches_in_view = nvis;
     sort_by_key(vis, vis_tmp, nvis);
     props_cull(&v, r, nx, ny, seen);
+    const uint32_t prop_cull_cyc = g_prop_cyc;   /* inside the cull time below */
     unsigned prop_ee = PROP_EE_TRIS;
     st->w_cyc_cull = ee_cycles() - c_start;
 
@@ -1412,14 +1496,26 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
          * (ordering them by distance made them swap as the camera moved). */
         if (cls == 2)
             sort_layers(sel, vis_tmp, nsel);
+        else if (g_fix_setup) {
+            if (g_fix_sort) group_materials_chained(sel, nsel, r);
+            else group_materials(sel, nsel, r);
+        }
         vu1w_begin();
+        Vu1Mat made;            /* the setup of material made_for, before any fading */
+        unsigned made_for = 0xFFFFFFFFu;
         for (unsigned si = 0; si < nsel; si++) {
             const RmsBatch *b = &r->batches[sel[si].batch];
             int partial = 0;
             if (g_vu_ok && !vu1_fault() && g_mtex[b->material].Vram) {
                 Vu1Mat vm;
                 const int add = (r->materials[b->material].flags & RMS_MF_ADD) != 0;
-                vu_mat(gs, &g_mtex[b->material], b->material, v.fx, cls, add, cls == 2 ? decal_zbias(&r->materials[b->material]) : 0, &vm);
+                if (g_fix_sort && b->material == made_for) {
+                    vm = made;
+                } else {
+                    vu_mat(gs, &g_mtex[b->material], b->material, v.fx, cls, add, cls == 2 ? decal_zbias(&r->materials[b->material]) : 0, &vm);
+                    made = vm;
+                    made_for = b->material;
+                }
                 if (cls == 0 && (g_wfade[sel[si].batch] & 15u) < 15u) {
                     vm.fade_a = (float)(g_wfade[sel[si].batch] & 15u) * (1.0f / 15.0f);
                     vu_mat_blend(gs, &vm, 0, vm.fade_a);
@@ -1438,16 +1534,14 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                         }
                     }
                 }
-                const uint32_t ta_ = ee_cycles();
+                const uint32_t ta_ = ee_cycles(), sent_ = send_cycles();
                 int added_ = vu1w_add_batch(&vv, r, sel[si].batch, &vm);
                 if (!added_) {   /* the chain is full: draw it and start another (handing the rest to the EE overran its packet buffer) */
-                    gsKit_queue_exec(gs);
-                    vu1w_submit();
-                    vu1w_begin();
+                    chain_next(gs);
                     added_ = vu1w_add_batch(&vv, r, sel[si].batch, &vm);
                 }
                 g_fade_a = vm.fade_a; g_fade_b = vm.fade_b;
-                g_cyc_add += ee_cycles() - ta_;
+                g_cyc_add += ee_cycles() - ta_ - (send_cycles() - sent_);
                 if (added_) {
                     const unsigned nt = b->n_indices / 3;
                     st->w_batches_drawn++;
@@ -1474,8 +1568,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
         props_pass(gs, &v, r, st, cls, &prop_ee);
         {
             const uint32_t t0 = ee_cycles();
-            gsKit_queue_exec(gs);   /* EE-drawn batches first, then the VU1 chain of this pass */
-            vu1w_submit();
+            chain_send(gs);   /* EE-drawn batches first, then the VU1 chain of this pass */
             g_cyc_vu += ee_cycles() - t0;
         }
         if (cls == 1)
@@ -1494,6 +1587,10 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
     st->w_vu_tris = vu1w_stat_tris();
     st->w_vu_batches = vu1w_stat_batches();
     st->w_vu_chunks = vu1w_stat_chunks();
+    perf_add(PERF_CULL, st->w_cyc_cull - prop_cull_cyc);
+    perf_add(PERF_CHAIN, g_cyc_add);
+    perf_add(PERF_CLIP, g_cyc_xform + g_cyc_tri);
+    perf_add(PERF_PROPS, g_prop_cyc);
     if (g_isph) {
         static unsigned frames;
         if (++frames % 300u == 1u) printf("props: %u drawn, %.1f ms EE\n", g_npsel, (double)((float)g_prop_cyc * (1000.0f / EE_HZ)));
@@ -1513,6 +1610,19 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
             n = bat = 0;
         }
     }
+}
+
+unsigned scene_solid_limit(void) { return g_solid_max; }
+
+void scene_set_bilinear(int on) { g_bilinear = on; }
+
+void scene_set_fixes(int setup, int overlap, int clip, int vu1, int lists, int sort)
+{
+    g_fix_sort = sort;
+    vu1w_set_uncached(lists);
+    g_fix_setup = setup; g_fix_overlap = overlap; g_fix_clip = clip; g_fix_vu1 = vu1;
+    vu1w_set_skip_same(setup);
+    vu1w_set_fast(vu1);
 }
 
 void scene_frame_time(float work_ms)

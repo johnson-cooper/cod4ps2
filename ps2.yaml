@@ -45,6 +45,7 @@ targets:
       - src/renderer/vu1_world.c
       - src/debug/overlay.c
       - src/debug/shot.c
+      - src/debug/perf.c
     include_dirs:
       - src
     libs:
