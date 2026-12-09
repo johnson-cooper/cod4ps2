@@ -483,3 +483,7 @@ The world draw lists are written past the data cache, which an emulator does not
 ## Map loading on joining (2026-12-08)
 
 The server's level is loaded when the first updates of the match arrive, before a class is chosen, behind a LOADING notice. Nothing is drawn or sent while it loads. PCSX2 only.
+
+## Players behind dropped surfaces (2026-12-09)
+
+Surfaces, props and fences between the camera and a living player are always drawn (see PERFORMANCE.md). Not covered: dead players, glass and decals, anything beyond 150 m. A distant object can pop into view when a player goes behind it. Tested in PCSX2 in one view only.

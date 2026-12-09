@@ -1197,7 +1197,7 @@ int main(int argc, char **argv)
         scene_set_fixes(g_profile.fix_setup, g_profile.fix_overlap, g_profile.fix_clip, g_profile.fix_vu1, g_profile.fix_lists, g_profile.fix_sort);
         scene_set_fov(g_aim_fov);   /* aiming down sights narrows the view */
         static PlayerPose pose[SESSION_ENTS];
-        static uint8_t pose_alive[SESSION_ENTS], drawn[SESSION_ENTS];
+        static uint8_t pose_alive[SESSION_ENTS], drawn[SESSION_ENTS], hid_prev[1024];   /* hid_prev: last frame's hidden players, by entity number */
         static uint16_t pose_num[SESSION_ENTS];
         unsigned np = 0;
         g_seek.n = g_seek.at = 0;
@@ -1259,6 +1259,17 @@ int main(int argc, char **argv)
                 pose_num[np] = e->num;
                 pose_alive[np++] = (uint8_t)!corpse;
             }
+            {
+                float at[SESSION_ENTS][3];
+                uint8_t lying[SESSION_ENTS];
+                unsigned na = 0;
+                for (unsigned i = 0; i < np; i++) {
+                    if (!pose_alive[i] || hid_prev[pose_num[i] & 1023u]) continue;   /* behind solid walls last frame: nothing to show */
+                    memcpy(at[na], pose[i].origin, sizeof at[0]);
+                    lying[na++] = pose[i].stance == PLAYER_PRONE;
+                }
+                scene_watch_players((const float (*)[3])at, lying, na);
+            }
             if (clp_ok) {
                 g_seek.clp = &clp;
                 g_seek.pose = pose;
@@ -1278,6 +1289,7 @@ int main(int argc, char **argv)
             if (g_seek.n) {
                 unsigned kept = 0;
                 for (unsigned i = 0; i < np; i++) {
+                    hid_prev[pose_num[i] & 1023u] = g_seek.hidden[i];
                     if (g_seek.hidden[i]) continue;
                     pose[kept] = pose[i];
                     pose_num[kept] = pose_num[i];

@@ -91,3 +91,9 @@ PCSX2 does not model the data cache, so it cannot show the gain of 6, nor a cohe
 Unlike the list program, culled vertices are still written to the GS packet (without drawing), so the GIF traffic does not shrink as the vertex count does. Whether the frame gets shorter has to be timed on a console: PCSX2 does not show VU1 or GIF cost reliably. The switch for it was removed for the 0.0.6 release; strips are always on.
 
 Bilinear became the default on 2026-12-08: the maintainer, comparing the two on a PS2 Slim, reports that it is faster. No frame times for the two were recorded. This takes back the earlier report of it running worse.
+
+## 2026-12-09: nothing dropped in front of a player
+
+To save time the world draw leaves out distant surfaces, small props and far cut-outs (fences, foliage). A player behind one showed through it. Now anything whose box (props: sphere) touches a line of sight to a player, from the camera to just short of the back of the body, is drawn even when it would have been dropped, at once and outside the budgets, so the depth test hides exactly the covered body parts. The line is as thick as the pose: 0.5 m across and 1 m up standing or crouching, 1.3 m by 0.5 m prone. Players found hidden behind solid walls the frame before are skipped (one frame of lag when one steps out). Dead players, blended layers (glass, decals) and anything past the 150 m draw distance are not covered.
+
+Checked in PCSX2 in one view of mp_crossfire with 9 stand-in players and the draw limits made tight: 418 player pixels, the same as with nothing dropped; 26 pixels showed through without the change. The surfaces brought back covered 1,819 pixels. Not checked: prone players, several views, heavy maps, frame time. Worst case by count: the forced ones are a subset of the dropped ones (about 3,300 of 68,000 triangles in the maintainer's Ambush photo, roughly 2 ms); typically far fewer. Not timed on a console.

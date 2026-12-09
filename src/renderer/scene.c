@@ -1100,6 +1100,91 @@ static float batch_depth(const View *v, const RmsBatch *b, float *half)
     return d[0] * v->fwd.x + d[1] * v->fwd.y + d[2] * v->fwd.z;
 }
 
+/* ------------------------------------------------------------------ what stands in front of a player
+ * Distant surfaces and props are dropped to save time. One that stands between the camera and a player is drawn all the same,
+ * so that the depth test hides exactly the part of the body behind it. */
+#define WATCH_MAX 32u
+#define WATCH_BEHIND 0.4f            /* metres: what lies this close behind the middle of a body is not in front of it */
+static float g_watch_at[WATCH_MAX][3];   /* scene space */
+static float g_watch_ext[WATCH_MAX][3];  /* half size of the body's box, scene axes */
+static float g_watch[WATCH_MAX][3];      /* this frame: from the camera to the body's middle */
+static unsigned g_nwatch;
+
+void scene_watch_players(const float (*feet)[3], const uint8_t *lying, unsigned n)
+{
+    g_nwatch = n < WATCH_MAX ? n : WATCH_MAX;
+    for (unsigned i = 0; i < g_nwatch; i++) {
+        g_watch_at[i][0] = feet[i][0] * WORLD_SCALE;
+        g_watch_at[i][1] = (feet[i][2] + (lying[i] ? 12.0f : 34.0f)) * WORLD_SCALE;
+        g_watch_at[i][2] = feet[i][1] * WORLD_SCALE;
+        /* standing or crouching: about 0.5 m across, 1 m up; lying (prone or dead): 1.3 m along, half a metre up */
+        g_watch_ext[i][0] = g_watch_ext[i][2] = lying[i] ? 1.3f : 0.5f;
+        g_watch_ext[i][1] = lying[i] ? 0.5f : 1.0f;
+    }
+}
+
+static void watch_setup(const View *v)
+{
+    for (unsigned i = 0; i < g_nwatch; i++) {
+        g_watch[i][0] = g_watch_at[i][0] - v->pos.x;
+        g_watch[i][1] = g_watch_at[i][1] - v->pos.y;
+        g_watch[i][2] = g_watch_at[i][2] - v->pos.z;
+    }
+}
+
+/* The part of the line of sight that counts: from the camera to just short of the back of the body. */
+static float watch_end(const float d[3])
+{
+    const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    return len > WATCH_BEHIND ? 1.0f - WATCH_BEHIND / len : 0.0f;
+}
+
+/* 1 if the sphere (centre relative to the camera) touches a line of sight to one of the players, which is as thick as the body. */
+static int covers_player(float x, float y, float z, float r)
+{
+    for (unsigned i = 0; i < g_nwatch; i++) {
+        const float *d = g_watch[i];
+        const float dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        float t = dd > 1e-4f ? (x * d[0] + y * d[1] + z * d[2]) / dd : 0.0f;
+        const float te = watch_end(d);
+        t = t < 0.0f ? 0.0f : (t > te ? te : t);
+        const float px = x - d[0] * t, py = y - d[1] * t, pz = z - d[2] * t;
+        const float ext = fmaxf(g_watch_ext[i][0], g_watch_ext[i][1]), reach = r + ext;
+        if (px * px + py * py + pz * pz <= reach * reach) return 1;
+    }
+    return 0;
+}
+
+/* The same for a box (scene space, relative to the camera): the line of sight against the box grown by the body's half size. */
+static int box_covers_player(const float lo[3], const float hi[3])
+{
+    for (unsigned i = 0; i < g_nwatch; i++) {
+        const float *d = g_watch[i];
+        float t0 = 0.0f, t1 = watch_end(d);
+        int hit = 1;
+        for (int a = 0; a < 3 && hit; a++) {
+            const float mn = lo[a] - g_watch_ext[i][a], mx = hi[a] + g_watch_ext[i][a];
+            if (fabsf(d[a]) < 1e-6f) { hit = mn <= 0.0f && 0.0f <= mx; continue; }
+            float ta = mn / d[a], tb = mx / d[a];
+            if (ta > tb) { const float s = ta; ta = tb; tb = s; }
+            if (ta > t0) t0 = ta;
+            if (tb < t1) t1 = tb;
+            hit = t0 <= t1;
+        }
+        if (hit) return 1;
+    }
+    return 0;
+}
+
+static int batch_covers_player(const View *v, const RmsBatch *b)
+{
+    if (!g_nwatch) return 0;
+    const float h = WORLD_SCALE;
+    const float lo[3] = { b->mins[0] * h - v->pos.x, b->mins[2] * h - v->pos.y, b->mins[1] * h - v->pos.z };
+    const float hi[3] = { b->maxs[0] * h - v->pos.x, b->maxs[2] * h - v->pos.y, b->maxs[1] * h - v->pos.z };
+    return box_covers_player(lo, hi);
+}
+
 /* ------------------------------------------------------------------ props
  * One mesh per model, drawn once per placement through the same VU1 path as the world: instead of moving the mesh, the camera is
  * moved into the model's space, so the batch constants carry the placement. */
@@ -1161,7 +1246,8 @@ static void props_cull(const View *v, const Rms *r, float nx, float ny, const ui
         const float rad = g_isph[i][3];
         const float dx = g_isph[i][0] - v->pos.x, dy = g_isph[i][1] - v->pos.y, dz = g_isph[i][2] - v->pos.z;
         const float d2 = dx * dx + dy * dy + dz * dz;
-        if (rad * rad * g_zoom * g_zoom < d2 * (PROP_MIN_SIZE * PROP_MIN_SIZE * PROP_SIZE_KEEP * PROP_SIZE_KEEP)) continue;
+        const int small = rad * rad * g_zoom * g_zoom < d2 * (PROP_MIN_SIZE * PROP_MIN_SIZE * PROP_SIZE_KEEP * PROP_SIZE_KEEP);
+        if (small && !g_nwatch) continue;
         const float lim = WORLD_DRAW_DIST + rad;
         if (d2 > lim * lim) continue;
         const float cz = dx * v->fwd.x + dy * v->fwd.y + dz * v->fwd.z;
@@ -1170,6 +1256,7 @@ static void props_cull(const View *v, const Rms *r, float nx, float ny, const ui
         if (v->gx * cz - cx < -rad * nx || v->gx * cz + cx < -rad * nx) continue;
         const float cy = dx * v->up.x + dy * v->up.y + dz * v->up.z;
         if (v->gy * cz - cy < -rad * ny || v->gy * cz + cy < -rad * ny) continue;
+        if (small && !covers_player(dx, dy, dz, rad)) continue;
         g_pvis[n].key = d2 / (rad * rad + 0.01f);   /* smallest = largest on screen */
         g_pvis[n].batch = (uint16_t)i;
         g_pvis[n].cls = rad * rad * g_zoom * g_zoom >= d2 * (PROP_MIN_SIZE * PROP_MIN_SIZE); g_pvis[n].sk = 0;   /* cls: large enough to be wanted */
@@ -1185,13 +1272,17 @@ static void props_cull(const View *v, const Rms *r, float nx, float ny, const ui
         const RmsProp *p = &r->props[r->inst[i].model];
         unsigned t = 0;
         for (unsigned b = 0; b < p->n_batches; b++) t += r->batches[p->first_batch + b].n_indices / 3;
-        const int want = g_pvis[k].cls && tris + t <= PROP_FRAME_TRIS;
-        int f = g_pseen[i] == last ? g_pfade[i] : (want ? 255 : 0);
+        int want = g_pvis[k].cls && tris + t <= PROP_FRAME_TRIS, cover = 0;
+        if (!want && g_nwatch)   /* in front of a player: drawn at once, outside the budget */
+            cover = covers_player(g_isph[i][0] - v->pos.x, g_isph[i][1] - v->pos.y, g_isph[i][2] - v->pos.z, g_isph[i][3]);
+        if (cover) want = 1;
+        int f = cover ? 255 : g_pseen[i] == last ? g_pfade[i] : (want ? 255 : 0);
         f += want ? PROP_FADE_STEP : -PROP_FADE_STEP;
         f = f < 0 ? 0 : (f > 255 ? 255 : f);
         g_pfade[i] = (uint8_t)f;
         g_pseen[i] = g_pframe;
-        if (want) tris += t;
+        if (cover) {}
+        else if (want) tris += t;
         else if (f == 0 || fading + t > PROP_FRAME_TRIS / 4u) continue;
         else fading += t;
         g_pvis[g_npsel++] = g_pvis[k];
@@ -1400,6 +1491,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
     const float layer_end = g_layer_end * g_zoom, layer_b = 1.0f / (layer_end * LAYER_FADE_PART), layer_a = layer_end * layer_b;
     const float cut_start = CUTOUT_DRAW_DIST * g_zoom, cut_end = CUTOUT_FADE_END * g_zoom;
     const float cut_b = 1.0f / (cut_end - cut_start), cut_a = cut_end * cut_b;
+    watch_setup(&v);
     for (unsigned c0 = 0; c0 < g_ncull; c0 += CULL_CLUSTER) {
         const int where = sphere_in_view(&v, g_csph[c0 / CULL_CLUSTER], nx, ny);
         if (!where) continue;
@@ -1418,7 +1510,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
              * end at layer_end. Both ends are depths, as the fade is, so what is skipped here is already invisible. */
             if (q->cls != 0) {
                 const float nearest = ctr[0] * v.fwd.x + ctr[1] * v.fwd.y + ctr[2] * v.fwd.z - q->r;
-                if (nearest > (q->cls == 1 ? cut_end : layer_end)) continue;
+                if (nearest > (q->cls == 1 ? cut_end : layer_end) && !(q->cls == 1 && covers_player(ctr[0], ctr[1], ctr[2], q->r))) continue;
             }
             vis[nvis].key = (dd + 1.0f) * q->weight;
             vis[nvis].batch = q->batch;
@@ -1471,13 +1563,16 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                 continue;
             if (cls == 0) {
                 const unsigned bi = vis[vi].batch, old = g_wfade[bi];
-                const int want = solid < g_solid_max;
+                const int within = solid < g_solid_max;
+                const int cover = !within && batch_covers_player(&v, &r->batches[bi]);
+                const int want = within || cover;
                 /* just come into view: shown as it should be at once, so that turning round does not fade everything in */
                 int level = seen_last && (old >> 4) == seen_last ? (int)(old & 15u) : (want ? 15 : 0);
-                level += want ? 2 : -2;
+                level = cover ? 15 : level + (want ? 2 : -2);
                 level = level < 0 ? 0 : (level > 15 ? 15 : level);
                 g_wfade[bi] = (uint8_t)((g_wframe << 4) | (unsigned)level);
-                if (want) solid++;
+                if (within) solid++;
+                else if (cover) {}
                 else if (level == 0 || fading >= SOLID_FADING_MAX) {
                     st->w_tris_over_budget += r->batches[bi].n_indices / 3;
                     continue;
@@ -1528,7 +1623,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                     const float depth = batch_depth(&v, b, &half);
                     const float fa = cls == 1 ? cut_a : layer_a, fb = cls == 1 ? cut_b : layer_b;
                     const float level = fade_at(fa, fb, depth + half);   /* the faintest point of the batch */
-                    if (level < 1.0f) {
+                    if (level < 1.0f && !(cls == 1 && batch_covers_player(&v, b))) {
                         if (add) {
                             vm.alpha = GS_SETREG_ALPHA(0, 2, 2, 1, (unsigned)(128.0f * fade_at(fa, fb, depth)));   /* glows ignore vertex alpha */
                         } else {
@@ -1583,6 +1678,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
             gsKit_set_primalpha(gs, ALPHA_NORMAL, 0);
         }
     }
+    g_nwatch = 0;   /* given again for each frame */
     st->w_cyc_xform = g_cyc_xform;
     st->w_cyc_tri = g_cyc_tri;
     st->w_cyc_list = g_cyc_list;
