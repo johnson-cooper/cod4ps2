@@ -92,3 +92,5 @@ Embedded unchanged from the PS2Build packages: iomanX, fileXio, sio2man, padman,
 ## Speed fixes (2026-12-08)
 
 No external code was used. The pipeline rules behind `vu1_world_fast.vsm` (register interlocks, the delay of Q and of the flag registers, branch hazards) are those described in public hardware documentation such as ps2tek (https://psi-rockin.github.io/ps2tek/).
+
+- Triangle strips (2026-12-08): `src/renderer/strip.c` (greedy stripifier) and `src/renderer/vu1_world_strip.vsm` are new code written from the general method; strip drawing with the XYZ2 ADC bit follows the GS's documented behaviour.

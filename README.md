@@ -9,7 +9,7 @@ in C for the PS2's own hardware. It joins a CoD4x server over the network adapte
 
 ## Status
 
-Early, playable, and rough in places. Version 0.0.5 is a public preview.
+Early, playable, and rough in places. Version 0.0.6 is a public preview.
 
 | Where | State |
 |---|---|
@@ -30,7 +30,7 @@ Early, playable, and rough in places. Version 0.0.5 is a public preview.
 
 - Only servers that allow unauthenticated clients can be joined (see [Server requirements](#server-requirements))
 - Few character animations, simple effects, no lightmaps, no voice chat or music
-- Frame rate varies with the map; large maps run well below 60 frames per second
+- Frame rate varies with the map; large maps run at about 20 to 30 frames per second
 - No mantle or ladder prediction
 
 The full list is in [`docs/KNOWN_ISSUES.md`](docs/KNOWN_ISSUES.md).

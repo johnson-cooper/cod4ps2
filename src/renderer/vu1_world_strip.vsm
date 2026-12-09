@@ -1,0 +1,114 @@
+; CoD4PS2 - VU1 world program for triangle strips. Memory and constants as in vu1_world.vsm, except:
+;
+; One run processes N vertices (N in ITOPS, <= 72) of triangle strips, built by renderer/strip.c. Every vertex is transformed
+; once and written out once; a vertex closes a triangle with the two before it. The position's w says how:
+;   0 = it closes none (the first two of a strip, padding), 1 = one wound as it stands, 2 = one wound the other way round.
+; A vertex that closes no drawn triangle (w = 0, back-facing, degenerate, near or outside the guard band) is written with the
+; XYZ2 ADC bit, so the GS takes it into its queue without drawing.
+;   904.z    1.5, for the winding factor: (w - 1.5) * w is 0, -0.5 or +1, applied to the swapped cross product
+; The GIF tag asks for a triangle strip and its NLOOP is N.
+;
+; Registers: vi02 buffer base, vi03 vertices left, vi04/05/06 pos/uv/col read pointers, vi07 output pointer, vi08 vertex count,
+;            vi09 tag address, vi10 reject mask, vi11 0x8000, vi12 fade wanted, vi13 vi14 scratch.
+;            vf24 and vf28 the screen positions of the two vertices before.
+; Timing rules as in vu1_world_fast.vsm: Q only after WAITQ; FCAND at least 4 pairs after CLIPW; FMAND at least 4 pairs after
+; the operation whose flags it reads, with only FTOI0 in the upper slots between; no branch on a register written just before.
+; SPDX-License-Identifier: GPL-3.0-only
+.vu
+.align 4
+.global vu1_world_strip_start
+vu1_world_strip_start:
+    nop                          xtop vi02
+    nop                          xitop vi03
+    nop                          lq.xyzw vf01, 900(vi00)
+    nop                          lq.xyzw vf02, 901(vi00)
+    nop                          lq.xyzw vf03, 902(vi00)
+    nop                          lq.xyzw vf04, 903(vi00)
+    nop                          lq.xyzw vf05, 904(vi00)
+    nop                          lq.xyzw vf06, 905(vi00)
+    nop                          lq.xyzw vf07, 906(vi00)
+    nop                          lq.xyzw vf08, 907(vi00)
+    nop                          lq.xyzw vf09, 908(vi00)
+    nop                          ilw.x vi10, 909(vi00)
+    nop                          ilw.y vi12, 909(vi00)
+    nop                          iaddiu vi04, vi02, 0
+    nop                          iaddiu vi05, vi02, 72
+    nop                          iaddiu vi06, vi02, 144
+    nop                          iaddiu vi09, vi02, 216
+    nop                          iaddiu vi07, vi02, 217
+    nop                          iaddiu vi08, vi03, 0
+    nop                          iaddiu vi11, vi00, 0x7fff
+    nop                          iaddiu vi11, vi11, 1
+    nop                          move.xyzw vf24, vf00
+    nop                          move.xyzw vf28, vf00
+vert_loop:
+    nop                          lqi.xyzw vf12, (vi04++)
+    nop                          lqi.xyzw vf15, (vi05++)
+    nop                          lqi.xyzw vf18, (vi06++)
+    itof0.xyzw vf12, vf12        nop
+    itof0.xy vf15, vf15          nop
+    ; ---- transform: clip = vf21
+    mulax.xyzw ACC, vf01, vf12x  nop
+    madday.xyzw ACC, vf02, vf12y nop
+    maddaz.xyzw ACC, vf03, vf12z nop
+    maddw.xyzw vf21, vf04, vf00w nop
+    subz.w vf13, vf12, vf05z     nop
+    mul.w vf13, vf13, vf12       div Q, vf00w, vf21w
+    ; ---- guard / near test of this vertex (the last three results stay in the clip flags)
+    mul.xyw vf25, vf21, vf08     nop
+    subw.z vf25, vf09, vf21      nop
+    clipw.xyz vf25, vf25         nop
+    mul.xy vf15, vf15, vf05      nop
+    nop                          waitq
+    ; ---- project: o = vf29, Q kept in w
+    mulq.xyz vf29, vf21, Q       nop
+    mulq.w vf29, vf00, Q         nop
+    add.xyz vf29, vf29, vf07     nop
+    ; ---- st = uv * scale * Q
+    mulw.xy vf15, vf15, vf29     nop
+    ; ---- back-face / zero-area: z of (cur - older) x (prev - older), times the winding factor; positive = draw
+    sub.xyz vf30, vf28, vf24     mr32.z vf15, vf29
+    sub.xyz vf31, vf29, vf24     nop
+    opmula.xyz ACC, vf31, vf30   nop
+    opmsub.xyz vf16, vf30, vf31  nop
+    mulw.z vf16, vf16, vf13      move.xyzw vf24, vf28
+    ftoi0.xyz vf17, vf29         move.xyzw vf28, vf29
+    nop                          fcand vi01, 0x3ffff
+    nop                          nop
+    nop                          iaddiu vi13, vi01, 0
+    nop                          fmand vi01, vi10
+    nop                          nop
+    nop                          ior vi01, vi01, vi13
+    nop                          iaddiu vi14, vi00, 0
+    nop                          ibeq vi01, vi00, keep
+    nop                          nop
+    nop                          iaddiu vi14, vi11, 0
+keep:
+    nop                          mfir.w vf17, vi14
+    nop                          ibeq vi12, vi00, nofade
+    nop                          nop
+    ; ---- distance fade of the vertex alpha: f = clamp(fade_a - fade_b * cam.z, 0, 1)
+    mulw.x vf10, vf09, vf21      nop
+    addy.x vf10, vf10, vf09      nop
+    maxx.x vf10, vf10, vf00      nop
+    miniw.x vf10, vf10, vf00     nop
+    itof0.w vf18, vf18           nop
+    mulx.w vf18, vf18, vf10      nop
+    ftoi0.w vf18, vf18           nop
+nofade:
+    nop                          sqi.xyzw vf15, (vi07++)
+    nop                          sqi.xyzw vf18, (vi07++)
+    nop                          sqi.xyzw vf17, (vi07++)
+    nop                          isubiu vi03, vi03, 1
+    nop                          nop
+    nop                          ibne vi03, vi00, vert_loop
+    nop                          nop
+    ; ---- finish: tag (vertex count | EOP) and kick
+    nop                          sq.xyzw vf06, 0(vi09)
+    nop                          iadd vi08, vi08, vi11
+    nop                          isw.x vi08, 0(vi09)
+    nop                          nop
+    nop                          xgkick vi09
+    nop                          nop
+    nop[e]                       nop
+    nop                          nop

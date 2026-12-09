@@ -45,9 +45,11 @@ unsigned vu1w_submit(void);
 void vu1w_set_skip_same(int on);
 /* Which microprogram the next chains upload: the first one, or the paired one. */
 void vu1w_set_fast(int on);
+/* Triangle strips instead of triangle lists, from the next vu1w_init on. */
+void vu1w_set_strips(int on);
 /* Write the chain past the data cache. */
 void vu1w_set_uncached(int on);
-/* The colours built by vu1w_init for a batch: 4 bytes per vertex, 3 vertices per triangle, in index order. */
+/* The colours built by vu1w_init for a batch: 4 bytes per vertex, 3 vertices per triangle, in index order. NULL with strips. */
 const uint8_t *vu1w_colors(uint32_t batch_index);
 
 void vu1w_stats_reset(void);

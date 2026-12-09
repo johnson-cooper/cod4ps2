@@ -157,3 +157,5 @@ View model file buffer 560 to 568 KiB (largest weapon 577,280 B). With the fade 
 - Boot log of a build with this change plus a temporary test hook: probe 29,981 KiB, arenas 26,112 KiB, 3,869 KiB left (3,584 required). Free heap in a match and the heavy maps were not re-measured.
 
 Speed fixes (2026-12-08): no new arena memory. The chains of one frame's passes are now written one behind another into the same DMA tag array and constant blocks, so that one can be built while the previous one is drawn; they start over from the beginning, after waiting, when little room is left. The second microprogram adds about 1 KiB to the program image.
+
+Triangle strips (2026-12-08, on by default): the VU1 vertex streams are about 40 % smaller (Crossfire 8443 KiB to 5124 KiB in the map arena, PCSX2).

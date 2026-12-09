@@ -40,7 +40,8 @@ typedef struct {
     int overlay;         /* 0 off, 1 full debug overlay, 2 timing panel, 3 timing panel with the scene's pixels cut off */
     int unlock_all;      /* every class and item, whatever the rank */
     /* the newer speed-ups, each with its own switch so that timings can be compared on the console */
-    int fix_players, fix_setup, fix_overlap, fix_clip, fix_vu1, fix_lists, fix_sort;
+    /* Frame rate changes of 0.0.6, always on: not saved and not in a menu. A test build can set one to 0. */
+    int fix_players, fix_setup, fix_overlap, fix_clip, fix_vu1, fix_lists, fix_sort, fix_strips;
     int bilinear;   /* world texture filtering: 0 trilinear, 1 bilinear */
     int class_choice;    /* 0..4 a custom class, 5..9 a stock default class */
     char name[PROFILE_NAME_MAX + 1];

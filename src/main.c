@@ -750,6 +750,7 @@ int main(int argc, char **argv)
         arena_reset_to(perm, mark);
     }
     load_world(&os, &clp, &clp_ok);
+    scene_set_strips(g_profile.fix_strips);
     os.world_mode = clp_ok ? load_render(gs, &os, &clp) : 0;
     g_world_loaded = clp_ok && os.world_mode;
     players_load(gs, g_map);
@@ -1179,6 +1180,7 @@ int main(int argc, char **argv)
                 clp_ok = 0;
                 memset(&clp, 0, sizeof clp);
                 load_world(&os, &clp, &clp_ok);
+                scene_set_strips(g_profile.fix_strips);
                 os.world_mode = clp_ok ? load_render(gs, &os, &clp) : 0;
                 g_world_loaded = clp_ok && os.world_mode;
                 players_load(gs, g_map);
@@ -1718,9 +1720,7 @@ int main(int argc, char **argv)
         }
 #ifndef COD4PS2_NO_OVERLAY
         if (show_overlay >= 2 && !(pad.down & PB_SELECT) && !menu_active()) {
-            char fixes_on[8] = { (char)('0' + g_profile.fix_players), (char)('0' + g_profile.fix_setup), (char)('0' + g_profile.fix_overlap),
-                                 (char)('0' + g_profile.fix_clip), (char)('0' + g_profile.fix_vu1), (char)('0' + g_profile.fix_lists), (char)('0' + g_profile.fix_sort), 0 };
-            perf_draw(gs, show_overlay == 3, fixes_on, ss.w_vu_batches, ss.w_vu_tris, scene_solid_limit(), ss.w_tris_over_budget);
+            perf_draw(gs, show_overlay == 3, ss.w_vu_batches, ss.w_vu_tris, scene_solid_limit(), ss.w_tris_over_budget);
         }
         if (show_overlay == 1 && !(pad.down & PB_SELECT) && !menu_active()) {
             /* The numbers are latched ~4 times a second: values rewritten every frame read as a flickering panel. */

@@ -51,6 +51,8 @@ void scene_frame_time(float work_ms);
 void scene_set_fixes(int setup, int overlap, int clip, int vu1, int lists, int sort);
 /* Texture filtering of the mip-mapped world: bilinear if on, else trilinear. */
 void scene_set_bilinear(int on);
+/* Triangle strips on VU1, from the next level load on. */
+void scene_set_strips(int on);
 unsigned scene_solid_limit(void);   /* the number of solid batches a view may draw just now */
 /* The camera's basis and projection, for other things drawn into the world after scene_draw. */
 typedef struct {

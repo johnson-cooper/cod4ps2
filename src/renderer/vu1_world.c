@@ -10,9 +10,11 @@
 #include <gsInline.h>
 
 #include "debug/perf.h"
+#include "renderer/strip.h"
 #include "renderer/vu1.h"
 #include "renderer/vu1_world_code.h"
 #include "renderer/vu1_world_fast_code.h"
+#include "renderer/vu1_world_strip_code.h"
 
 #define VU_LIGHT_GAIN 1.8f      /* the converter has no lightmaps yet: textures alone look dark next to the original, so brighten the static light */
 #define T_MAX 24u                /* triangles per VU run (fills one half of the double buffer) */
@@ -25,6 +27,9 @@
 typedef struct __attribute__((aligned(16))) { uint32_t w[4]; } QW;
 
 static uint8_t *g_pos, *g_uv, *g_col;     /* unrolled streams: 8 / 4 / 4 bytes per vertex, 3 vertices per triangle */
+/* With g_strips the streams hold triangle strips instead (renderer/strip.c), and g_first and g_tris count vertices. Chosen when
+ * the streams are built: there is no memory to keep both. */
+static int g_strips, g_want_strips = 1;
 static uint32_t *g_first;                 /* per batch: first padded triangle in the streams */
 static uint32_t *g_tris;                  /* per batch: padded triangle count (multiple of 4) */
 static uint32_t g_n_batches, g_total_tris;
@@ -78,32 +83,83 @@ void vu1w_set_uncached(int on)
     write_through();
 }
 
+void vu1w_set_strips(int on) { g_want_strips = on; }
+
+/* Blended surfaces must keep the order they are listed in. */
+static int keeps_order(const Rms *r, const RmsBatch *b) { return (r->materials[b->material].flags & (RMS_MF_DECAL | RMS_MF_BLEND)) != 0; }
+
+/* The streams of a batch's n strip vertices. A vertex's colour is its own tint times the flat light, so shared corners agree. */
+static void fill_strip(const Rms *r, uint32_t bi, const uint16_t *vert, const uint8_t *flag, unsigned n)
+{
+    static const float up[3] = { 0.0f, 0.0f, 1.0f };
+    const RmsBatch *b = &r->batches[bi];
+    const RmsVert *bv = r->verts + b->first_vert;
+    const uint32_t mfl = r->materials[b->material].flags;
+    const int valpha = (mfl & (RMS_MF_DECAL | RMS_MF_BLEND)) && !(mfl & RMS_MF_ADD);
+    const float sh = vu1w_static_shade(up) * 0.5f * VU_LIGHT_GAIN;
+    uint16_t *op = (uint16_t *)(g_pos + (size_t)g_first[bi] * 8);
+    int16_t *ou = (int16_t *)(g_uv + (size_t)g_first[bi] * 4);
+    uint8_t *oc = g_col + (size_t)g_first[bi] * 4;
+    for (unsigned i = 0; i < n; i++) {
+        const RmsVert *v = &bv[vert[i]];
+        op[4 * i] = v->p[0]; op[4 * i + 1] = v->p[1]; op[4 * i + 2] = v->p[2]; op[4 * i + 3] = flag[i];
+        ou[2 * i] = v->uv[0]; ou[2 * i + 1] = v->uv[1];
+        for (int k = 0; k < 3; k++) {
+            const int q = (int)(v->c[k] * sh + 0.5f);
+            oc[4 * i + k] = (uint8_t)(q > 255 ? 255 : q);
+        }
+        oc[4 * i + 3] = valpha ? (uint8_t)((v->c[3] + 1) >> 1) : 0x80;
+    }
+}
+
 int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
 {
+    g_strips = g_want_strips && GFX_CLASSIC;   /* the other look lights each face by itself: corners could not be shared */
     g_n_batches = r->n_batches;
     g_first = (uint32_t *)arena_alloc(perm, sizeof(uint32_t) * (g_n_batches + 1), 16);
     g_tris = (uint32_t *)arena_alloc(perm, sizeof(uint32_t) * (g_n_batches + 1), 16);
     if (!g_first || !g_tris)
         return 0;
+    /* Strips are worked out once. Until the streams are allocated their size is not known, so the result waits at the far end of
+     * the arena, which is left free again afterwards: the streams and it together are smaller than the lists' streams. */
+    uint16_t *s_vert = NULL;
+    uint8_t *s_flag = NULL;
+    if (g_strips) {
+        size_t bound = 0;
+        for (uint32_t i = 0; i < g_n_batches; i++) bound += r->batches[i].n_indices + 8u;   /* every triangle on its own, padded */
+        const size_t need = (bound * 3u + 63u) & ~(size_t)63u;
+        if (need + 64u > perm->size - perm->used) g_strips = 0;
+        else {
+            uint8_t *end = (uint8_t *)(((uintptr_t)perm->base + perm->size - need) & ~(uintptr_t)15u);
+            s_vert = (uint16_t *)(void *)end;
+            s_flag = end + bound * 2u;
+        }
+    }
     uint32_t total = 0;
     for (uint32_t i = 0; i < g_n_batches; i++) {
-        uint32_t t = r->batches[i].n_indices / 3;
+        const RmsBatch *b = &r->batches[i];
+        uint32_t t = b->n_indices / 3;
         g_first[i] = total;
-        g_tris[i] = (t + 3u) & ~3u;
+        g_tris[i] = g_strips ? strip_build(r->indices + b->first_index, t, keeps_order(r, b), s_vert + total, s_flag + total) : (t + 3u) & ~3u;
         total += g_tris[i];
     }
     g_total_tris = total;
-    g_pos = (uint8_t *)arena_alloc(perm, (size_t)total * 24, 64);
-    g_uv = (uint8_t *)arena_alloc(perm, (size_t)total * 12, 64);
-    g_col = (uint8_t *)arena_alloc(perm, (size_t)total * 12, 64);
+    const size_t corners = g_strips ? total : (size_t)total * 3;
+    g_pos = (uint8_t *)arena_alloc(perm, corners * 8, 64);
+    g_uv = (uint8_t *)arena_alloc(perm, corners * 4, 64);
+    g_col = (uint8_t *)arena_alloc(perm, corners * 4, 64);
     g_tags = (DmaTag *)arena_alloc(perm, sizeof(DmaTag) * TAG_CAP, 64);
     g_blk = (QW *)arena_alloc(perm, sizeof(QW) * BLK_QW * MAX_BATCHES_PER_CHAIN, 64);
     if (!g_pos || !g_uv || !g_col || !g_tags || !g_blk) {
-        printf("vu1w: no memory for %u triangles (%u KiB of streams, %u KiB of chain)\n", (unsigned)total, (unsigned)(total * 48 / 1024),
+        printf("vu1w: no memory for %u corners (%u KiB of streams, %u KiB of chain)\n", (unsigned)corners, (unsigned)(corners * 16 / 1024),
                (unsigned)((sizeof(DmaTag) * TAG_CAP + sizeof(QW) * BLK_QW * MAX_BATCHES_PER_CHAIN) / 1024));
         return 0;
     }
 
+    if (g_strips) {
+        if (perm->base + perm->used > (uint8_t *)s_vert) { printf("vu1w: no room to build the strips\n"); return 0; }
+        for (uint32_t bi = 0; bi < g_n_batches; bi++) fill_strip(r, bi, s_vert + g_first[bi], s_flag + g_first[bi], g_tris[bi]);
+    } else
     for (uint32_t bi = 0; bi < g_n_batches; bi++) {
         const RmsBatch *b = &r->batches[bi];
         const RmsVert *bv = r->verts + b->first_vert;
@@ -153,8 +209,8 @@ int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
     g_ox0 = gsKit_float_to_int_x(gs, 0.0f);
     g_oy0 = gsKit_float_to_int_y(gs, 0.0f);
     int sx = gsKit_float_to_int_x(gs, 1.0f) - g_ox0, sy = gsKit_float_to_int_y(gs, 1.0f) - g_oy0;
-    printf("vu1w: %u batches, %u padded triangles, streams %u KiB, GS offset (%d,%d), unit %d/%d\n", (unsigned)g_n_batches, (unsigned)total,
-           (unsigned)(total * 48u / 1024u), g_ox0, g_oy0, sx, sy);
+    printf("vu1w: %u batches, %u %s, streams %u KiB, GS offset (%d,%d), unit %d/%d\n", (unsigned)g_n_batches, (unsigned)total,
+           g_strips ? "strip vertices" : "padded triangles", (unsigned)(corners * 16u / 1024u), g_ox0, g_oy0, sx, sy);
     return sx == 16 && sy == 16;
 }
 
@@ -174,7 +230,7 @@ static int push(uint64_t tag, uint32_t v0, uint32_t v1)
 void vu1w_set_skip_same(int on) { g_skip_same = on; }
 void vu1w_set_fast(int on) { g_fast_code = on; }
 
-const uint8_t *vu1w_colors(uint32_t bi) { return g_col + (size_t)g_first[bi] * 12; }
+const uint8_t *vu1w_colors(uint32_t bi) { return g_strips ? NULL : g_col + (size_t)g_first[bi] * 12; }
 
 void vu1w_begin(void)
 {
@@ -186,8 +242,8 @@ void vu1w_begin(void)
     g_start = g_ntags;
     g_have_state = 0;
     g_pend_tris = g_pend_chunks = g_pend_batches = 0;
-    const uint32_t *code = g_fast_code ? vu1_world_fast_code : vu1_world_code;
-    const unsigned n_instr = (unsigned)(g_fast_code ? sizeof vu1_world_fast_code : sizeof vu1_world_code) / 8u;
+    const uint32_t *code = g_strips ? vu1_world_strip_code : g_fast_code ? vu1_world_fast_code : vu1_world_code;
+    const unsigned n_instr = (unsigned)(g_strips ? sizeof vu1_world_strip_code : g_fast_code ? sizeof vu1_world_fast_code : sizeof vu1_world_code) / 8u;
     push(DMATAG((n_instr + 1u) / 2u, DMA_ID_REF, code), VIF_NOP, VIF_MPG(n_instr, 0));
     push(DMATAG(0, DMA_ID_CNT, 0), VIF_BASE(0), VIF_OFFSET(BUF_OFFSET));
     push(DMATAG(0, DMA_ID_CNT, 0), VIF_STCYCL(1, 1), VIF_NOP);
@@ -235,7 +291,8 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
     const uint32_t ntri = g_tris[bi];
     if (ntri == 0)
         return 1;
-    const uint32_t chunks = (ntri + T_MAX - 1u) / T_MAX;
+    const uint32_t per_run = g_strips ? STRIP_RUN : T_MAX;   /* ntri counts vertices with strips */
+    const uint32_t chunks = (ntri + per_run - 1u) / per_run;
     if (g_nblk + BLK_QW > BLK_QW * MAX_BATCHES_PER_CHAIN || g_ntags + 3u + 5u * chunks + 2u > TAG_CAP)
         return 0;
     QW *blk = &g_blk_w[g_nblk];   /* written in address order, never read */
@@ -269,9 +326,10 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
         cam_of(v, o, c0);
         setv(&k[3], 16.0f * v->fx * c0[0], -16.0f * v->fy * c0[1], v->zb, c0[2]);
     }
-    setv(&k[4], b->uv_scale[0], b->uv_scale[1], 0.0f, 0.0f);
+    setv(&k[4], b->uv_scale[0], b->uv_scale[1], 1.5f, 0.0f);   /* z: the strip program's winding factor */
     k[5].w[0] = 0;
-    k[5].w[1] = (uint32_t)((1u << 14) | (m->prim << 15)) | (3u << 28);
+    const uint64_t prim = g_strips ? (m->prim & ~(uint64_t)7u) | 4u : m->prim;   /* 4 = triangle strip */
+    k[5].w[1] = (uint32_t)((1u << 14) | (prim << 15)) | (3u << 28);
     k[5].w[2] = 0x512u;   /* ST, RGBAQ, XYZ2 */
     k[5].w[3] = 0;
     setv(&k[6], (float)g_ox0 + 16.0f * v->cx, (float)g_oy0 + 16.0f * v->cy, v->za + (float)m->zbias, 0.0f);
@@ -293,18 +351,20 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
     }
     push(DMATAG(10, DMA_ID_REF, &blk[7]), VIF_STCYCL(1, 1), VIF_UNPACK(VIF_FMT_V4_32, 10, CONST_ADDR, 0, 0));
 
-    const uint8_t *pp = g_pos + (size_t)g_first[bi] * 24, *pu = g_uv + (size_t)g_first[bi] * 12, *pc = g_col + (size_t)g_first[bi] * 12;
-    for (uint32_t done = 0; done < ntri; done += T_MAX) {
-        uint32_t t = ntri - done < T_MAX ? ntri - done : T_MAX;   /* multiple of 4 */
+    const size_t at = (size_t)g_first[bi] * (g_strips ? 1u : 3u);
+    const uint8_t *pp = g_pos + at * 8, *pu = g_uv + at * 4, *pc = g_col + at * 4;
+    for (uint32_t done = 0; done < ntri; done += per_run) {
+        const uint32_t t = ntri - done < per_run ? ntri - done : per_run;   /* multiple of 4 */
+        const uint32_t nv = g_strips ? t : 3u * t;
         push(DMATAG(0, DMA_ID_CNT, 0), VIF_STCYCL(1, 1), 0x04000000u | t);                         /* ITOP t */
-        push(DMATAG(t * 3 / 2, DMA_ID_REF, pp), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_16, 3 * t, 0, 1, 1));
-        push(DMATAG(t * 3 / 4, DMA_ID_REF, pu), VIF_NOP, VIF_UNPACK(VIF_FMT_V2_16, 3 * t, 72, 1, 0));
-        push(DMATAG(t * 3 / 4, DMA_ID_REF, pc), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_8, 3 * t, 144, 1, 1));
+        push(DMATAG(nv / 2, DMA_ID_REF, pp), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_16, nv, 0, 1, 1));
+        push(DMATAG(nv / 4, DMA_ID_REF, pu), VIF_NOP, VIF_UNPACK(VIF_FMT_V2_16, nv, 72, 1, 0));
+        push(DMATAG(nv / 4, DMA_ID_REF, pc), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_8, nv, 144, 1, 1));
         push(DMATAG(0, DMA_ID_CNT, 0), VIF_MSCAL(0), VIF_NOP);
-        pp += t * 24; pu += t * 12; pc += t * 12;
+        pp += nv * 8; pu += nv * 4; pc += nv * 4;
         g_pend_chunks++;
     }
-    g_pend_tris += ntri;
+    g_pend_tris += g_strips ? b->n_indices / 3u : ntri;
     g_pend_batches++;
     return 1;
 }

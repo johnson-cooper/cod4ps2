@@ -469,7 +469,7 @@ The CONTROLS menu now holds the settings (sensitivity per axis and while aiming,
 
 ## Speed fixes (2026-12-08)
 
-The five switches under `OPTIONS` are untested on hardware. If the picture breaks or the game stops on a console, turn them off one at a time; `FIX 3 OVERLAP` and `FIX 5 VU1` change timing-sensitive code. Seen in PCSX2 with the fixes on:
+The speed changes of 0.0.6 had switches under `OPTIONS` while they were tried; the release has them always on, with no switch. The maintainer played builds with all of them on a PS2 Slim without reporting a broken picture or a stop. Seen in PCSX2:
 
 - `FIX 2 SETUP` draws solid surfaces in a different order, so where two lie at the same depth far away, the other one can win (at most 78 pixels in any of nine test views on four maps).
 - `FIX 4 CLIPPING` shades near-wall triangles from the stored colours, which differ by one step of 16-bit colour from what the EE computed before; they now match the neighbouring VU1-drawn triangles.
@@ -478,7 +478,7 @@ The five switches under `OPTIONS` are untested on hardware. If the picture break
 
 Announcements the server writes with the pulse effect (kill streak earned, opening lines) are removed by their decay times, and after three seconds at most. The letter-by-letter typing of the effect is not drawn. The server was seen sending the decay times (PCSX2, local server), and the stock scripts use this effect for kill streak notices, but a kill streak was not earned in a test: the removal itself has not been seen on screen.
 
-`FIX 6 LISTS` writes memory past the cache, which an emulator does not model: if a console shows flickering or broken world geometry or stops, turn it off first.
+The world draw lists are written past the data cache, which an emulator does not model: suspect that first if a console shows broken world geometry or stops (`vu1w_set_uncached`).
 
 ## Map loading on joining (2026-12-08)
 

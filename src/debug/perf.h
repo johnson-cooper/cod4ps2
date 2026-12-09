@@ -27,6 +27,6 @@ void perf_add(int slot, uint32_t cycles);
 uint32_t perf_pending(int slot);   /* what the current frame has collected so far */
 void perf_frame_end(void);         /* closes a frame */
 /* `no_pixels`: the title says the scene was drawn into a one-pixel window. */
-void perf_draw(GSGLOBAL *gs, int no_pixels, const char *fixes, unsigned batches, unsigned tris, unsigned limit, unsigned left);
+void perf_draw(GSGLOBAL *gs, int no_pixels, unsigned batches, unsigned tris, unsigned limit, unsigned left);
 
 #endif

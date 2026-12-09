@@ -418,7 +418,7 @@ static int g_vu_ok;           /* VU1 world path initialised */
 static uint32_t g_cyc_vu;     /* EE cycles spent submitting / waiting for VU1 chains during the current world_draw */
 static int g_tour_on = 1;
 static int g_fix_setup = 1, g_fix_overlap = 1, g_fix_clip = 1, g_fix_vu1 = 1, g_fix_sort = 1;
-static int g_bilinear;   /* sample the nearest mip level only, instead of blending the two around it */
+static int g_bilinear = 1;   /* sample the nearest mip level only, instead of blending the two around it */
 static float g_tour_t;
 static unsigned g_tour_i;
 
@@ -936,7 +936,10 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
             continue;
         }
         int shade256 = 0;
-        if (!baked || !tex) {   /* the same view-independent light as the VU1 path (world normal from the quantised positions), so the two paths match */
+        if ((!baked || !tex) && GFX_CLASSIC && g_fix_clip) {
+            static const float up[3] = { 0.0f, 0.0f, 1.0f };
+            shade256 = (int)(vu1w_static_shade(up) * 460.8f);   /* the flat light does not depend on the face */
+        } else if (!baked || !tex) {   /* the same view-independent light as the VU1 path (world normal from the quantised positions), so the two paths match */
             const RmsVert *q0 = &bv[id[0]], *q1 = &bv[id[1]], *q2 = &bv[id[2]];
             float a3[3], c3w[3], wn[3];
             for (int k = 0; k < 3; k++) { a3[k] = (q1->p[k] - q0->p[k]) * ext[k]; c3w[k] = (q2->p[k] - q0->p[k]) * ext[k]; }
@@ -1615,6 +1618,8 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
 unsigned scene_solid_limit(void) { return g_solid_max; }
 
 void scene_set_bilinear(int on) { g_bilinear = on; }
+
+void scene_set_strips(int on) { vu1w_set_strips(on); }
 
 void scene_set_fixes(int setup, int overlap, int clip, int vu1, int lists, int sort)
 {

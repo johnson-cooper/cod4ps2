@@ -38,7 +38,7 @@ The log line `world: ... ms (cull, chain, clip xform, clip tri, props)` (every 3
 
 ## 2026-12-08: bilinear instead of trilinear mip filtering (tried, not adopted)
 
-A test ELF sampled one mip level instead of blending two on the VU1 world path. The maintainer reported that it seemed to run worse on a PS2 Slim; no frame times were recorded and the cause is not known. Trilinear filtering stays the default.
+A test ELF sampled one mip level instead of blending two on the VU1 world path. The maintainer reported that it seemed to run worse on a PS2 Slim; no frame times were recorded and the cause is not known. Trilinear filtering stayed the default at first.
 
 Same day, later: both are now a menu choice (OPTIONS, TEXTURE FILTER), so that they can be compared in one spot on a console. It applies to the mip-mapped world and props; players, the weapon and the near-plane fallback path are unchanged.
 
@@ -56,7 +56,7 @@ Also changed, with an unchanged picture in one PCSX2 pose: the weapon's depth cl
 
 The first `TIMING` reading from the maintainer's console (0.0.6-dev, outdoor view in a match, not a controlled pose): 67.3 ms a frame, 14.9 FPS; world 39.7 of which 26.4 waiting for VU1; clipping 5.8, chain building 3.3; **player visibility checks 16.9** although no player was drawn; vertical sync wait 5.7. The cache flush read 0.0, so it was left alone.
 
-Five fixes, each with a switch in `OPTIONS` (all on by default; the panel's first line shows them as five digits):
+Five fixes, each of which had a switch in `OPTIONS` while they were tried (removed for the 0.0.6 release, where they are always on):
 
 1. **Players.** Players that `players_draw` would reject as off screen are no longer line-checked, and the remaining checks run a line at a time while the EE waits for VU1. `TRACE a(b)` shows the total and the part done inside the wait.
 2. **Setup.** Solid batches are grouped by material within runs of 96 of the nearest-first list; a batch with the same GS state as the previous one sends no state packet and waits only for the microprogram (`FLUSHE`), not for its drawing (`FLUSH`). In one PCSX2 view of mp_crossfire, 712 of 1,026 solid batches then followed one of the same material, against 52 before. The screen clear uses 32-pixel columns.
@@ -78,3 +78,16 @@ Console, all five fixes on, NO PIXELS (maintainer photo, mp_crossfire in a match
 7. **Sorting.** Materials are grouped in one pass (chains per material) instead of an insertion sort, and a material's GS setup is worked out once per run of its batches.
 
 PCSX2 does not model the data cache, so it cannot show the gain of 6, nor a coherency mistake in it: only a console can.
+
+## 2026-12-08: triangle strips on VU1 (switch 8, not yet timed on a console)
+
+`src/renderer/strip.c` turns each batch into triangle strips when a level is loaded (no converter change); `vu1_world_strip.vsm` transforms and writes each vertex once and uses the XYZ2 ADC bit for what it does not draw. Blended surfaces keep their list order. Measured on the desktop and in PCSX2:
+
+- 1.81 to 1.88 vertices a triangle (a list has 3.00) on Shipment, Crossfire, Strike, Convoy and City Streets.
+- Crossfire vertex streams: 8443 KiB as lists, 5124 KiB as strips.
+- Crossfire load: about 1.05 s longer in PCSX2 (1.25 s from the texture upload to the finished streams, 0.2 s with lists).
+- Five fixed views: lists and strips differ by one colour step at most in three, and by more than that in 3 and 12 pixels in the other two. A match on a local server ran with strips on without a VU1 stop.
+
+Unlike the list program, culled vertices are still written to the GS packet (without drawing), so the GIF traffic does not shrink as the vertex count does. Whether the frame gets shorter has to be timed on a console: PCSX2 does not show VU1 or GIF cost reliably. The switch for it was removed for the 0.0.6 release; strips are always on.
+
+Bilinear became the default on 2026-12-08: the maintainer, comparing the two on a PS2 Slim, reports that it is faster. No frame times for the two were recorded. This takes back the earlier report of it running worse.

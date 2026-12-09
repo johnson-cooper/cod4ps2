@@ -29,13 +29,13 @@ void perf_frame_end(void)
     g_frames = 0;
 }
 
-void perf_draw(GSGLOBAL *gs, int no_pixels, const char *fixes, unsigned batches, unsigned tris, unsigned limit, unsigned left)
+void perf_draw(GSGLOBAL *gs, int no_pixels, unsigned batches, unsigned tris, unsigned limit, unsigned left)
 {
     const float *m = g_shown;
     float other = m[PERF_WORLD] - (m[PERF_CULL] + m[PERF_CHAIN] + m[PERF_CLIP] + m[PERF_PROPS] + m[PERF_WAIT_DMA] + m[PERF_WAIT_VU] + m[PERF_FLUSH] + m[PERF_IN_WAIT]);
     if (other < 0.0f) other = 0.0f;
     OverlayLine l[9];
-    snprintf(l[0].text, sizeof l[0].text, "%s %s FIX %s", no_pixels ? "NO PIXELS" : "TIMING", COD4PS2_VERSION, fixes);
+    snprintf(l[0].text, sizeof l[0].text, "%s %s", no_pixels ? "NO PIXELS" : "TIMING", COD4PS2_VERSION);
     snprintf(l[1].text, sizeof l[1].text, "FRAME %.1f  FPS %.1f  MAX %.0f", (double)m[PERF_FRAME],
              (double)(m[PERF_FRAME] > 0.0f ? 1000.0f / m[PERF_FRAME] : 0.0f), (double)g_max_shown);
     snprintf(l[2].text, sizeof l[2].text, "LOGIC %.1f  WORLD %.1f", (double)m[PERF_LOGIC], (double)m[PERF_WORLD]);
