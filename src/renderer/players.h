@@ -25,6 +25,8 @@ void players_load(GSGLOBAL *gs, const char *map);          /* the bodies of this
  * stand-in (drawn, or out of view); returns the triangles sent to the GS. */
 /* 0 when a body at `origin` (CoD4 units, at the feet) cannot be on screen: players_draw would leave it out anyway. */
 int players_in_view(const Camera *c, const float origin[3]);
+void players_set_mid(int on);   /* test toggle: the middle-detail body from 3 m to 7 m (default on); off draws the detailed body out to 7 m */
+void players_set_vu0(int on);   /* the body vertices on VU0 (cod4ps2/body.txt starting with 1) */
 unsigned players_draw(GSGLOBAL *gs, const Camera *c, const PlayerPose *p, unsigned n, uint8_t *drawn);
 
 #endif

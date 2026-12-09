@@ -380,6 +380,15 @@ static GSPRIMSTQPOINT *g_stq;
 #define LAYER_END_MAX 80.0f
 #define LAYER_FADE_PART 0.35f      /* of the end depth */
 static float g_layer_end = 30.0f;
+/* Pressure 0..1 shrinks what props and blended layers may spend once the solid surfaces have given up what they can and the frame
+ * is still slow (scene_frame_time). At 0 nothing changes; at 1 props get half their triangles and layers about half theirs and
+ * end 35 m out instead of 80. It moves slowly so that what leaves fades (props and layers fade by themselves). */
+#define PRESS_PROP_TRIS_DROP 3000u
+#define PRESS_LAYER_TRIS_DROP 4500u
+#define PRESS_LAYER_END_DROP 45.0f
+static float g_pressure;
+static int g_press_force = -1;   /* the timing overlay's test toggle: 0 or 1 holds the pressure there, -1 follows the frame time */
+static float press_now(void) { return g_press_force >= 0 ? (float)g_press_force : g_pressure; }
 static float g_fade_a = 1.0f, g_fade_b = 0.0f;   /* the fade of the batch the EE is clipping (see Vu1Mat) */
 
 static inline float fade_at(float a, float b, float depth)
@@ -590,6 +599,10 @@ int scene_set_world(GSGLOBAL *gs, const Rms *rms, const Clp *clp, Arena *perm)
     g_tvf = (uint8_t *)arena_alloc(perm, mx ? mx : 1, 16);
     g_stq = (GSPRIMSTQPOINT *)arena_alloc(perm, sizeof(GSPRIMSTQPOINT) * STQ_CAP, 16);
     const int cull_ok = cull_init(perm, rms);
+    if (clp)   /* the first spawns as lines for cod4ps2/view.txt (x y z yaw pitch, eye height), for repeatable A/B captures */
+        for (unsigned i = 0; i < clp->n_spawns && i < 8u; i++)
+            printf("pose %u: %.1f %.1f %.1f %.1f 0\n", i, (double)clp->spawns[i].origin[0], (double)clp->spawns[i].origin[1],
+                   (double)(clp->spawns[i].origin[2] + EYE_UNITS), (double)clp->spawns[i].angles[1]);
     g_mtex = (GSTEXTURE *)arena_alloc(perm, sizeof(GSTEXTURE) * (rms->n_materials ? rms->n_materials : 1), 16);
     g_mip_tbp = (uint64_t *)arena_alloc(perm, sizeof(uint64_t) * (rms->n_materials ? rms->n_materials : 1), 16);
     g_mip_n = (uint8_t *)arena_alloc(perm, (rms->n_materials ? rms->n_materials : 1), 16);
@@ -841,7 +854,64 @@ static inline unsigned outcode(const CV *p, const View *v)
 
 static inline int clamp255(float x) { return x < 0.0f ? 0 : (x > 255.0f ? 255 : (int)x); }
 
-static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatch *b, SceneStats *st, unsigned *budget, int zbias, int violators_only)
+/* The camera transform of two quantised vertices on VU0 (macro mode, the EE's own vector unit: nothing else in the program uses it). The
+ * R5900 FPU is not pipelined; this does the three multiplies and three adds for all of x, y, z at once. The sums keep the order of the
+ * scalar expression, ((t + px*cx) + py*cy) + pz*cz; the VU rounds toward zero, so results can differ from the FPU's in the last bit (the
+ * guard margins on the reject test cover that). `cols`: the three matrix columns and then t, 16 floats, 16-byte aligned; `out`: two
+ * results, 8 floats, 16-byte aligned. */
+#define CLIP_VU0 1
+static int g_clip_vu0;   /* off unless SELECT+RIGHT turns it on (timing overlay up): the VU0 path is not bit for bit the FPU's and is untimed on a console */
+#if CLIP_VU0
+static inline void xform2_vu0(const uint16_t *p0, const uint16_t *p1, const float *cols, float *out)
+{
+    unsigned long a0, b0, c0, a1, b1, c1;
+    __asm__ volatile(
+        "lqc2 $vf4, 0(%[cols])\n"
+        "lqc2 $vf5, 16(%[cols])\n"
+        "lqc2 $vf6, 32(%[cols])\n"
+        "lqc2 $vf7, 48(%[cols])\n"
+        "lhu %[a0], 0(%[p0])\n"
+        "lhu %[b0], 2(%[p0])\n"
+        "lhu %[c0], 4(%[p0])\n"
+        "lhu %[a1], 0(%[p1])\n"
+        "lhu %[b1], 2(%[p1])\n"
+        "lhu %[c1], 4(%[p1])\n"
+        "dsll %[b0], %[b0], 16\n"
+        "dsll32 %[c0], %[c0], 0\n"
+        "dsll %[b1], %[b1], 16\n"
+        "dsll32 %[c1], %[c1], 0\n"
+        "or %[a0], %[a0], %[b0]\n"
+        "or %[a1], %[a1], %[b1]\n"
+        "or %[a0], %[a0], %[c0]\n"
+        "or %[a1], %[a1], %[c1]\n"
+        "pextlh %[a0], $0, %[a0]\n"
+        "pextlh %[a1], $0, %[a1]\n"
+        "qmtc2 %[a0], $vf8\n"
+        "qmtc2 %[a1], $vf9\n"
+        "vitof0.xyzw $vf8, $vf8\n"
+        "vitof0.xyzw $vf9, $vf9\n"
+        "vmulx.xyzw $vf10, $vf4, $vf8\n"
+        "vmulx.xyzw $vf13, $vf4, $vf9\n"
+        "vmuly.xyzw $vf11, $vf5, $vf8\n"
+        "vmuly.xyzw $vf14, $vf5, $vf9\n"
+        "vmulz.xyzw $vf12, $vf6, $vf8\n"
+        "vmulz.xyzw $vf15, $vf6, $vf9\n"
+        "vadd.xyzw $vf10, $vf7, $vf10\n"
+        "vadd.xyzw $vf13, $vf7, $vf13\n"
+        "vadd.xyzw $vf10, $vf10, $vf11\n"
+        "vadd.xyzw $vf13, $vf13, $vf14\n"
+        "vadd.xyzw $vf10, $vf10, $vf12\n"
+        "vadd.xyzw $vf13, $vf13, $vf15\n"
+        "sqc2 $vf10, 0(%[out])\n"
+        "sqc2 $vf13, 16(%[out])\n"
+        : [a0] "=&r"(a0), [b0] "=&r"(b0), [c0] "=&r"(c0), [a1] "=&r"(a1), [b1] "=&r"(b1), [c1] "=&r"(c1)
+        : [p0] "r"(p0), [p1] "r"(p1), [cols] "r"(cols), [out] "r"(out)
+        : "memory");
+}
+#endif
+
+/* tl, ntl: only these triangles of the batch need looking at (the VU1 drew the rest); NULL: all of them. */
+static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatch *b, SceneStats *st, unsigned *budget, int zbias, int violators_only, const uint16_t *tl, unsigned ntl)
 {
     const View v = *vp;
     const unsigned ntri = b->n_indices / 3;
@@ -869,11 +939,58 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
             for (int r_ = 0; r_ < 3; r_++) mx[r_][c] = axis[0] * row[r_]->x + axis[1] * row[r_]->y + axis[2] * row[r_]->z;
         }
     }
+#if CLIP_VU0
+    static float cols[16] __attribute__((aligned(16)));
+    static float res[8] __attribute__((aligned(16)));
+    for (int c = 0; c < 3; c++) { cols[4 * c] = mx[0][c]; cols[4 * c + 1] = mx[1][c]; cols[4 * c + 2] = mx[2][c]; cols[4 * c + 3] = 0.0f; }
+    cols[12] = tx[0]; cols[13] = tx[1]; cols[14] = tx[2]; cols[15] = 0.0f;
+#endif
     /* With violators_only, mark each vertex the VU1 would reject, once: most triangles have none and are skipped at once. */
     const float lim_x = 1400.0f * 1.005f * 0.995f / v.fx, lim_y = 1400.0f * 1.005f * 0.995f / v.fy;
-    unsigned violating = 0;
+    unsigned violating = 0, n_viol = 0;
     const int uv_later = g_fix_clip && violators_only;   /* texture coordinates only for the corners of what is clipped */
-    for (unsigned i = 0; i < b->n_verts; i++) {
+    /* Two vertices at a time: the R5900 FPU takes several cycles per operation, and the second vertex's multiplies fill the first one's
+     * waits. The sums are written in the same order as for one vertex, so the numbers are bit for bit the same. */
+    const unsigned nv = tl ? 0u : b->n_verts;
+    unsigned i = 0;
+    for (; i + 1u < nv; i += 2u) {
+        float *o = &g_tv[5u * i], *o1 = o + 5;
+        float x0, y0, z0, x1, y1, z1;
+#if CLIP_VU0
+        if (g_clip_vu0) {
+            xform2_vu0(bv[i].p, bv[i + 1u].p, cols, res);
+            x0 = res[0]; y0 = res[1]; z0 = res[2]; x1 = res[4]; y1 = res[5]; z1 = res[6];
+        } else
+#endif
+        {
+            const float p0x = bv[i].p[0], p0y = bv[i].p[1], p0z = bv[i].p[2];
+            const float p1x = bv[i + 1u].p[0], p1y = bv[i + 1u].p[1], p1z = bv[i + 1u].p[2];
+            x0 = tx[0] + p0x * mx[0][0] + p0y * mx[0][1] + p0z * mx[0][2];
+            x1 = tx[0] + p1x * mx[0][0] + p1y * mx[0][1] + p1z * mx[0][2];
+            y0 = tx[1] + p0x * mx[1][0] + p0y * mx[1][1] + p0z * mx[1][2];
+            y1 = tx[1] + p1x * mx[1][0] + p1y * mx[1][1] + p1z * mx[1][2];
+            z0 = tx[2] + p0x * mx[2][0] + p0y * mx[2][1] + p0z * mx[2][2];
+            z1 = tx[2] + p1x * mx[2][0] + p1y * mx[2][1] + p1z * mx[2][2];
+        }
+        o[0] = x0; o[1] = y0; o[2] = z0;
+        o1[0] = x1; o1[1] = y1; o1[2] = z1;
+        if (!uv_later) {
+            o[3] = bv[i].uv[0] * b->uv_scale[0];
+            o[4] = bv[i].uv[1] * b->uv_scale[1];
+            o1[3] = bv[i + 1u].uv[0] * b->uv_scale[0];
+            o1[4] = bv[i + 1u].uv[1] * b->uv_scale[1];
+        }
+        if (violators_only) {
+            const unsigned out0 = z0 < NEAR_Z * 1.005f || fabsf(x0) > lim_x * z0 || fabsf(y0) > lim_y * z0;
+            const unsigned out1 = z1 < NEAR_Z * 1.005f || fabsf(x1) > lim_x * z1 || fabsf(y1) > lim_y * z1;
+            const CV q0 = { x0, y0, z0, 0.0f, 0.0f }, q1 = { x1, y1, z1, 0.0f, 0.0f };
+            g_tvf[i] = (uint8_t)(out0 | (outcode(&q0, &v) << 1));   /* bit 0: the VU1 rejects it; above: view planes it is outside */
+            g_tvf[i + 1u] = (uint8_t)(out1 | (outcode(&q1, &v) << 1));
+            violating |= out0 | out1;
+            n_viol += out0 + out1;
+        }
+    }
+    for (; i < nv; i++) {
         const float px = bv[i].p[0], py = bv[i].p[1], pz = bv[i].p[2];
         float *o = &g_tv[5 * i];
         o[0] = tx[0] + px * mx[0][0] + py * mx[0][1] + pz * mx[0][2];
@@ -886,10 +1003,39 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
         if (violators_only) {
             const unsigned out = o[2] < NEAR_Z * 1.005f || fabsf(o[0]) > lim_x * o[2] || fabsf(o[1]) > lim_y * o[2];
             const CV p = { o[0], o[1], o[2], 0.0f, 0.0f };
-            g_tvf[i] = (uint8_t)(out | (outcode(&p, &v) << 1));   /* bit 0: the VU1 rejects it; above: view planes it is outside */
+            g_tvf[i] = (uint8_t)(out | (outcode(&p, &v) << 1));
             violating |= out;
+            n_viol += out;
         }
     }
+    unsigned nxf = 0;
+    if (tl) {   /* only the corners of the listed triangles, each once (0xFF in the flags: not done yet; a done one is at most 0x3F) */
+        for (unsigned q = 0; q < ntl; q++)
+            for (int k = 0; k < 3; k++) g_tvf[ix[3u * tl[q] + (unsigned)k]] = 0xFFu;
+        for (unsigned q = 0; q < ntl; q++) {
+            for (int k = 0; k < 3; k++) {
+                const unsigned vi = ix[3u * tl[q] + (unsigned)k];
+                if (g_tvf[vi] != 0xFFu) continue;
+                nxf++;
+                const float px = bv[vi].p[0], py = bv[vi].p[1], pz = bv[vi].p[2];
+                float *o = &g_tv[5u * vi];
+                o[0] = tx[0] + px * mx[0][0] + py * mx[0][1] + pz * mx[0][2];
+                o[1] = tx[1] + px * mx[1][0] + py * mx[1][1] + pz * mx[1][2];
+                o[2] = tx[2] + px * mx[2][0] + py * mx[2][1] + pz * mx[2][2];
+                if (!uv_later) {
+                    o[3] = bv[vi].uv[0] * b->uv_scale[0];
+                    o[4] = bv[vi].uv[1] * b->uv_scale[1];
+                }
+                const unsigned out = o[2] < NEAR_Z * 1.005f || fabsf(o[0]) > lim_x * o[2] || fabsf(o[1]) > lim_y * o[2];
+                const CV p = { o[0], o[1], o[2], 0.0f, 0.0f };
+                g_tvf[vi] = (uint8_t)(out | (outcode(&p, &v) << 1));
+                violating |= out;
+                n_viol += out;
+            }
+        }
+        perf_add(PERF_XV, nxf); perf_add(PERF_XVIOL, n_viol);
+    }
+    if (violators_only && !tl) { perf_add(PERF_XV, nv); perf_add(PERF_XVIOL, n_viol); }
     float ext[3];   /* quantised units to world units, for the face normals below */
     for (int k = 0; k < 3; k++) ext[k] = (b->maxs[k] - b->mins[k]) * (1.0f / 65535.0f);
     st->w_batches_drawn++;
@@ -899,12 +1045,14 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
     /* The VU1 path's colours were worked out at load, with the same light: the EE need not do it again for what it clips. */
     const uint8_t *baked = g_fix_clip && violators_only ? vu1w_colors((uint32_t)(b - r->batches)) : NULL;
     unsigned nstq = 0;
-    for (unsigned t = 0; t < (violators_only && !violating ? 0u : ntri); t++) {
+    const unsigned nloop = tl ? ntl : ntri;
+    for (unsigned t = 0; t < (violators_only && !violating ? 0u : nloop); t++) {
         if (*budget == 0) {
-            st->w_tris_over_budget += ntri - t;
+            st->w_tris_over_budget += nloop - t;
             break;
         }
-        unsigned id[3] = { ix[3 * t], ix[3 * t + 1], ix[3 * t + 2] };
+        const unsigned tt = tl ? tl[t] : t;
+        unsigned id[3] = { ix[3 * tt], ix[3 * tt + 1], ix[3 * tt + 2] };
         /* The batch was drawn by the VU1, which drops every triangle with a vertex nearer than the near limit or outside the guard
          * band (vu1_world.vsm); only those are drawn here, clipped. The margin makes this set a superset (a sliver may be drawn
          * twice, never missed). */
@@ -921,6 +1069,7 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
         unsigned o0 = outcode(&p[0], &v), o1 = outcode(&p[1], &v), o2 = outcode(&p[2], &v);
         if (o0 & o1 & o2)
             continue;   /* wholly outside one plane */
+        if (violators_only) perf_add(PERF_XTRI, 1u);
 
         /* Debug shading: headlight on the camera-space face normal (the mesh has no normals yet). */
         float ax = p[1].x - p[0].x, ay = p[1].y - p[0].y, az = p[1].z - p[0].z;
@@ -983,7 +1132,7 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
             uint8_t tr_[3], tg_[3], tb_[3];
             for (int k = 0; k < 3; k++) {
                 if (baked) {
-                    const uint8_t *c3 = baked + 12u * t + 4u * (gouraud ? (unsigned)k : 0u);
+                    const uint8_t *c3 = baked + 12u * tt + 4u * (gouraud ? (unsigned)k : 0u);
                     tr_[k] = c3[0]; tg_[k] = c3[1]; tb_[k] = c3[2];
                     continue;
                 }
@@ -1267,12 +1416,13 @@ static void props_cull(const View *v, const Rms *r, float nx, float ny, const ui
      * should be at once, so that turning round does not make everything fade in. */
     const uint16_t last = g_pframe++;
     unsigned tris = 0, fading = 0;
+    const unsigned prop_cap = PROP_FRAME_TRIS - (unsigned)(press_now() * (float)PRESS_PROP_TRIS_DROP);
     for (unsigned k = 0; k < n; k++) {
         const unsigned i = g_pvis[k].batch;
         const RmsProp *p = &r->props[r->inst[i].model];
         unsigned t = 0;
         for (unsigned b = 0; b < p->n_batches; b++) t += r->batches[p->first_batch + b].n_indices / 3;
-        int want = g_pvis[k].cls && tris + t <= PROP_FRAME_TRIS, cover = 0;
+        int want = g_pvis[k].cls && tris + t <= prop_cap, cover = 0;
         if (!want && g_nwatch)   /* in front of a player: drawn at once, outside the budget */
             cover = covers_player(g_isph[i][0] - v->pos.x, g_isph[i][1] - v->pos.y, g_isph[i][2] - v->pos.z, g_isph[i][3]);
         if (cover) want = 1;
@@ -1283,7 +1433,7 @@ static void props_cull(const View *v, const Rms *r, float nx, float ny, const ui
         g_pseen[i] = g_pframe;
         if (cover) {}
         else if (want) tris += t;
-        else if (f == 0 || fading + t > PROP_FRAME_TRIS / 4u) continue;
+        else if (f == 0 || fading + t > prop_cap / 4u) continue;
         else fading += t;
         g_pvis[g_npsel++] = g_pvis[k];
     }
@@ -1368,7 +1518,7 @@ static void props_pass(GSGLOBAL *gs, const View *v, const Rms *r, SceneStats *st
             }
             if (!vu1w_batch_safe(&vv, bt) && *ee_budget) {
                 g_fade_a = vm.fade_a; g_fade_b = 0.0f;
-                draw_batch(gs, &pv, r, bt, st, ee_budget, 0, 1);
+                draw_batch(gs, &pv, r, bt, st, ee_budget, 0, 1, NULL, 0);
                 g_fade_a = 1.0f;
             }
         }
@@ -1585,10 +1735,13 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
             sel[nsel++] = vis[vi];
         }
         if (cls == 2) {   /* move the end of the layers slowly towards what the target allows */
-            if (layer_tris > LAYER_TRIS_TARGET || nsel > LAYER_BATCH_TARGET) g_layer_end -= 0.6f;
-            else if (layer_tris < LAYER_TRIS_TARGET * 4u / 5u && nsel < LAYER_BATCH_TARGET * 4u / 5u) g_layer_end += 0.25f;
+            const float pr = press_now();
+            const unsigned target = LAYER_TRIS_TARGET - (unsigned)(pr * (float)PRESS_LAYER_TRIS_DROP);
+            const float end_max = LAYER_END_MAX - pr * PRESS_LAYER_END_DROP;
+            if (layer_tris > target || nsel > LAYER_BATCH_TARGET) g_layer_end -= 0.6f;
+            else if (layer_tris < target * 4u / 5u && nsel < LAYER_BATCH_TARGET * 4u / 5u) g_layer_end += 0.25f;
             if (g_layer_end < LAYER_END_MIN) g_layer_end = LAYER_END_MIN;
-            if (g_layer_end > LAYER_END_MAX) g_layer_end = LAYER_END_MAX;
+            if (g_layer_end > end_max) g_layer_end = end_max;
         }
         /* Sort-key order, then file order within a key: coplanar decals of one key must stack the same way from every position
          * (ordering them by distance made them swap as the camera moved). */
@@ -1645,7 +1798,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                     st->w_batches_drawn++;
                     if (cls == 1) st->w_tris_atest += nt;
                     if (cls == 2) st->w_tris_decal += nt;
-                    if (vu1w_batch_safe(&vv, b)) continue;
+                    if (vu1w_last_batch_safe(&vv, b)) continue;
                     partial = 1;   /* straddles the near plane / guard band: the VU1 dropped those triangles, the EE draws just them */
                 }
             }
@@ -1657,7 +1810,9 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
             if (cls == 2)
                 gsKit_set_primalpha(gs, (r->materials[b->material].flags & RMS_MF_ADD) ? ALPHA_ADD : ALPHA_NORMAL, 0);
             if (!partial) { g_fade_a = 1.0f; g_fade_b = 0.0f; }
-            draw_batch(gs, &v, r, b, st, &pass_budget, cls == 2 ? decal_zbias(&r->materials[b->material]) : 0, partial);
+            unsigned ntl = 0;
+            const uint16_t *tl = partial ? vu1w_ee_tris(&ntl) : NULL;
+            draw_batch(gs, &v, r, b, st, &pass_budget, cls == 2 ? decal_zbias(&r->materials[b->material]) : 0, partial, tl, ntl);
             g_fade_a = 1.0f; g_fade_b = 0.0f;
             if (cls == 1) st->w_tris_atest += before - pass_budget;
             if (cls == 2) st->w_tris_decal += before - pass_budget;
@@ -1689,26 +1844,9 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
     perf_add(PERF_CULL, st->w_cyc_cull - prop_cull_cyc);
     perf_add(PERF_CHAIN, g_cyc_add);
     perf_add(PERF_CLIP, g_cyc_xform + g_cyc_tri);
+    perf_add(PERF_CLIP_X, g_cyc_xform);
+    perf_add(PERF_CLIP_T, g_cyc_tri);
     perf_add(PERF_PROPS, g_prop_cyc);
-    if (g_isph) {
-        static unsigned frames;
-        if (++frames % 300u == 1u) printf("props: %u drawn, %.1f ms EE\n", g_npsel, (double)((float)g_prop_cyc * (1000.0f / EE_HZ)));
-    }
-
-    {   /* mean EE time per renderer part over 300 frames (the part's name in the log is what to optimise) */
-        static float sum[6];
-        static unsigned n, bat;
-        sum[0] += (float)st->w_cyc_cull; sum[1] += (float)g_cyc_add; sum[2] += (float)g_cyc_xform; sum[3] += (float)g_cyc_tri; sum[4] += (float)g_prop_cyc;
-        sum[5] += (float)(ee_cycles() - c_start);
-        bat += st->w_vu_batches;
-        if (++n == 300u) {
-            const float k = 1000.0f / (float)EE_HZ / 300.0f;
-            printf("world: %.1f ms (cull %.1f, chain %.1f, clip xform %.1f, clip tri %.1f, props %.1f), %u batches, solid limit %u\n", (double)(sum[5] * k), (double)(sum[0] * k),
-                   (double)(sum[1] * k), (double)(sum[2] * k), (double)(sum[3] * k), (double)(sum[4] * k), bat / 300u, g_solid_max);
-            for (int i = 0; i < 6; i++) sum[i] = 0.0f;
-            n = bat = 0;
-        }
-    }
 }
 
 unsigned scene_solid_limit(void) { return g_solid_max; }
@@ -1716,6 +1854,8 @@ unsigned scene_solid_limit(void) { return g_solid_max; }
 void scene_set_bilinear(int on) { g_bilinear = on; }
 
 void scene_set_strips(int on) { vu1w_set_strips(on); }
+void scene_set_pipe(int on) { vu1w_set_pipe(on); }
+void scene_set_clip_vu0(int on) { g_clip_vu0 = on; }
 
 void scene_set_fixes(int setup, int overlap, int clip, int vu1, int lists, int sort)
 {
@@ -1731,7 +1871,14 @@ void scene_frame_time(float work_ms)
     /* down faster than up, and slowly enough that what leaves can still fade (24 a frame over the 7 frames of a fade) */
     if (work_ms > FRAME_SLOW_MS) g_solid_max = g_solid_max > SOLID_BATCH_MIN + 24u ? g_solid_max - 24u : SOLID_BATCH_MIN;
     else if (work_ms < FRAME_CALM_MS) g_solid_max = g_solid_max + 8u < SOLID_BATCH_MAX ? g_solid_max + 8u : SOLID_BATCH_MAX;
+    /* props and layers only give up more once the solid surfaces are down towards their floor and the frame is still slow */
+    if (work_ms > FRAME_SLOW_MS && g_solid_max < SOLID_BATCH_MIN + 300u) g_pressure = g_pressure + 0.02f < 1.0f ? g_pressure + 0.02f : 1.0f;
+    else if (work_ms < FRAME_CALM_MS) g_pressure = g_pressure - 0.01f > 0.0f ? g_pressure - 0.01f : 0.0f;
 }
+
+void scene_set_pressure(int held) { g_press_force = held; }   /* -1 follows the frame time, 0 or 1 holds it */
+int scene_pressure_held(void) { return g_press_force; }
+float scene_pressure(void) { return press_now(); }
 
 void scene_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
 {

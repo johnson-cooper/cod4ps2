@@ -132,6 +132,8 @@ static void plane_of(const Clp *c, uint32_t idx, float n[3], float *dist, int *k
     n[0] = p->n[0]; n[1] = p->n[1]; n[2] = p->n[2]; *dist = p->dist; *kind = p->kind > 3 ? 3 : p->kind;
 }
 
+uint32_t clp_stat[4];
+
 void clp_trace_init(ClpTrace *t)
 {
     memset(t, 0, sizeof *t);
@@ -449,6 +451,7 @@ static void trace_aabb_r(const Clp *c, const Tw *tw, uint32_t tree, ClpTrace *tr
 
 static void trace_aabb_tree(const Clp *c, const Tw *tw, uint32_t tree, ClpTrace *trace)
 {
+    clp_stat[3]++;
     const ClpAabbTree *t = &c->aabb_trees[tree];
     if (t->material >= c->n_materials) return;
     const ClpMaterial *material = &c->materials[t->material];
@@ -597,6 +600,7 @@ typedef enum { LEAD_NONE, LEAD_AXIAL, LEAD_SIDE } LeadKind;
 
 static void trace_brush(const Clp *c, const Tw *tw, const ClpBrush *brush, ClpTrace *trace)
 {
+    clp_stat[2]++;
     float enter = 0.0f, leave = trace->fraction;
     int all_solid = 1;
     LeadKind lead = LEAD_NONE;
@@ -697,6 +701,7 @@ static void trace_lb_r(const Clp *c, const Tw *tw, uint32_t node, const float p1
     float p1[4];
     memcpy(p1, p1_in, sizeof p1);   /* by value, as in the original: the split below advances the local copy */
     for (;;) {
+        clp_stat[1]++;
         const ClpLbNode *n = &c->lb_nodes[node];
         if ((tw->contents & n->contents) == 0) return;
         if (n->kind == 1) {
@@ -763,6 +768,7 @@ static void trace_tree_r(const Clp *c, const Tw *tw, int32_t num, const float p1
     float p1[4];
     memcpy(p1, p1_in, sizeof p1);
     while (num >= 0) {
+        clp_stat[0]++;
         const ClpNode *node = &c->nodes[num];
         float nn[3], pd; int kind;
         plane_of(c, node->plane, nn, &pd, &kind);

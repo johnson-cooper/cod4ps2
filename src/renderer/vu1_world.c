@@ -15,6 +15,8 @@
 #include "renderer/vu1_world_code.h"
 #include "renderer/vu1_world_fast_code.h"
 #include "renderer/vu1_world_strip_code.h"
+#include "renderer/vu1_world_pipe_code.h"
+#include "renderer/vu1_world_pipe2_code.h"
 
 #define VU_LIGHT_GAIN 1.8f      /* the converter has no lightmaps yet: textures alone look dark next to the original, so brighten the static light */
 #define T_MAX 24u                /* triangles per VU run (fills one half of the double buffer) */
@@ -22,9 +24,20 @@
 #define CONST_ADDR 900u
 #define MAX_BATCHES_PER_CHAIN 1400u
 #define BLK_QW 17u   /* per batch: 7 QW of GS state (tag + 6 registers) + 10 QW of VU constants */
-#define TAG_CAP 14000u
+#define TAG_CAP 16000u
 
 typedef struct __attribute__((aligned(16))) { uint32_t w[4]; } QW;
+
+/* One 128-bit store (sq) instead of four 32-bit ones: the chain arrays are written through the uncached accelerated segment, where
+ * every store is a bus write that the write-gathering buffer has to merge. GCC does not emit sq for 128-bit integer copies (it
+ * splits them into two sd), so the pair of doublewords is combined with PCPYLD and stored with sq by hand. */
+typedef unsigned int u128v __attribute__((mode(TI)));
+static inline void sq2(void *dst, uint64_t lo, uint64_t hi)
+{
+    ((volatile uint64_t *)dst)[0] = lo;
+    ((volatile uint64_t *)dst)[1] = hi;
+}
+static inline uint32_t fbits(float f) { union { float f; uint32_t u; } x; x.f = f; return x.u; }
 
 static uint8_t *g_pos, *g_uv, *g_col;     /* unrolled streams: 8 / 4 / 4 bytes per vertex, 3 vertices per triangle */
 /* With g_strips the streams hold triangle strips instead (renderer/strip.c), and g_first and g_tris count vertices. Chosen when
@@ -45,14 +58,20 @@ static int g_uncached;
 static unsigned g_start;                   /* first tag of the chain being built: earlier chains of the frame may still be drawing */
 static int g_skip_same;                    /* leave out GS state equal to the previous batch's */
 static uint64_t g_last_state[6];
+typedef struct { uint64_t w[5]; } RunKey;   /* what 905..909 depend on besides the GS state: prim, zbias | fade_a, fade_b | cx, cy | za | guard_px | near_z */
+static RunKey g_last_key;
 static int g_have_state;
+static int g_pipe_code;                    /* strips with a throughput-scheduled program: 1 = vu1_world_pipe.vsm, 2 = vu1_world_pipe2.vsm */
 static int g_fast_code;                    /* the paired microprogram (vu1_world_fast.vsm) */
 static unsigned g_ntags, g_nblk, g_stat_tris, g_stat_chunks, g_stat_batches, g_pend_tris, g_pend_chunks, g_pend_batches;
 
+static unsigned g_cl_culled, g_cl_seen;   /* clusters looked at / left out, since the last report */
 void vu1w_stats_reset(void) { g_stat_tris = g_stat_chunks = g_stat_batches = 0; }
 unsigned vu1w_stat_tris(void) { return g_stat_tris; }
 unsigned vu1w_stat_chunks(void) { return g_stat_chunks; }
 unsigned vu1w_stat_batches(void) { return g_stat_batches; }
+unsigned vu1w_stat_clusters_culled(void) { return g_cl_culled; }
+unsigned vu1w_stat_clusters_seen(void) { return g_cl_seen; }
 
 /* ------------------------------------------------------------------ stream construction */
 
@@ -112,8 +131,190 @@ static void fill_strip(const Rms *r, uint32_t bi, const uint16_t *vert, const ui
     }
 }
 
+/* ------------------------------------------------------------------ clusters
+ * A world batch is cut into clusters of up to CL_TRIS triangles that face the same way (normals sorted into 54 directions, small
+ * directions pooled into one "mixed" cluster). Each cluster is its own strip stream and chunk, with a bounding sphere and a back-face
+ * cone, so a cluster that faces away from the eye or lies off the screen is not sent at all: the VU1 would only have thrown its
+ * triangles away after transforming every vertex. Triangles are only reordered, positions are untouched. Blended batches (list order
+ * matters) and the prop models stay one cluster that is always sent. */
+#define CL_TRIS 32u
+#define CL_MIN 8u
+#define VU_WORLD_SCALE 0.0254f
+/* Per cluster: its vertex and triangle counts (always kept), and, if there was room for it, the culling data (18 bytes): the bounding
+ * sphere (centre in 0.05 m, radius in 0.01 m, rounded up; r = 0 means "always send") and the cone (axis in 1/32767, cos(alpha) in
+ * 1/65535 rounded down, K in 1/32767 of the radius rounded up). Cluster strips are separate strips cut at the run ends, so their
+ * vertex counts are what the draw loop needs even when the culling data is missing. */
+typedef struct { int16_t c[3]; uint16_t r; int16_t a[3]; uint16_t cosa; int16_t k; } ClCull;
+static ClCull *g_clc;              /* NULL: no culling data, the clusters are all sent */
+static uint8_t *g_clnv, *g_clnt;
+static uint16_t *g_ctri;           /* per clustered batch: its triangle numbers in cluster order (a cluster's are consecutive); NULL: not kept */
+static uint32_t *g_cbase;          /* where each batch's list starts in g_ctri */
+#define EE_LIST_CAP 3072u
+static uint16_t g_ee_list[EE_LIST_CAP];   /* the triangles of the last batch added that the EE has to look at (clusters that may cross the near limit or the guard band) */
+static unsigned g_ee_n;
+static int g_ee_ok;
+static uint32_t *g_bcl;            /* per batch: index of its first cluster (n_batches + 1 entries) */
+static uint8_t *g_keep;            /* scratch: which clusters of the batch in hand are sent */
+static unsigned g_max_cl;
+static int g_cl_on = 1;
+void vu1w_set_cluster_cull(int on) { g_cl_on = on != 0; }
+int vu1w_cluster_cull(void) { return g_cl_on; }
+
+static void tri_pos(const RmsBatch *b, const float ext[3], const RmsVert *bv, const uint16_t *ix, unsigned t, float p[3][3])
+{
+    for (int j = 0; j < 3; j++) {
+        const RmsVert *q = &bv[ix[3 * t + j]];
+        const float w0 = b->mins[0] + q->p[0] * ext[0], w1 = b->mins[1] + q->p[1] * ext[1], w2 = b->mins[2] + q->p[2] * ext[2];
+        p[j][0] = w0 * VU_WORLD_SCALE; p[j][1] = w2 * VU_WORLD_SCALE; p[j][2] = w1 * VU_WORLD_SCALE;   /* scene axes: (x, z, y) */
+    }
+}
+
+/* Unit normal of the triangle as listed (front-facing when n . (eye - p) > 0); 0 if it has no area. */
+static int tri_normal(const float p[3][3], float n[3])
+{
+    const float e1[3] = { p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2] };
+    const float e2[3] = { p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2] };
+    n[0] = e1[1] * e2[2] - e1[2] * e2[1]; n[1] = e1[2] * e2[0] - e1[0] * e2[2]; n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+    const float len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (len < 1e-9f) return 0;
+    n[0] /= len; n[1] /= len; n[2] /= len;
+    return 1;
+}
+
+static unsigned dir_key(const float n[3])
+{
+    const float an[3] = { fabsf(n[0]), fabsf(n[1]), fabsf(n[2]) };
+    const unsigned d = an[0] >= an[1] && an[0] >= an[2] ? 0u : (an[1] >= an[2] ? 1u : 2u);
+    const unsigned u = (d + 1u) % 3u, w = (d + 2u) % 3u;
+    int cu = (int)((n[u] / an[d] + 1.0f) * 1.5f), cw = (int)((n[w] / an[d] + 1.0f) * 1.5f);
+    cu = cu < 0 ? 0 : (cu > 2 ? 2 : cu);
+    cw = cw < 0 ? 0 : (cw > 2 ? 2 : cw);
+    return (2u * d + (n[d] < 0.0f ? 1u : 0u)) * 9u + (unsigned)cu * 3u + (unsigned)cw;
+}
+
+#define CL_MISC 54u
+/* Sorts the batch's triangles into groups (order = triangle numbers, gstart = group starts, gstart[ng] = nt). With order NULL only
+ * the number of groups is worked out. */
+static unsigned batch_groups(const Rms *r, const RmsBatch *b, uint8_t *key, uint32_t *order, uint32_t *gstart)
+{
+    const RmsVert *bv = r->verts + b->first_vert;
+    const uint16_t *ix = r->indices + b->first_index;
+    const unsigned nt = b->n_indices / 3u;
+    float ext[3];
+    for (int k = 0; k < 3; k++) ext[k] = (b->maxs[k] - b->mins[k]) * (1.0f / 65535.0f);
+    unsigned cnt[CL_MISC + 1u] = { 0 };
+    for (unsigned t = 0; t < nt; t++) {
+        float p[3][3], n[3];
+        key[t] = (uint8_t)(tri_normal((tri_pos(b, ext, bv, ix, t, p), p), n) ? dir_key(n) : CL_MISC);
+        cnt[key[t]]++;
+    }
+    for (unsigned k = 0; k < CL_MISC; k++)
+        if (cnt[k] < CL_MIN) { cnt[CL_MISC] += cnt[k]; cnt[k] = 0; }
+    unsigned ng = 0;
+    for (unsigned k = 0; k <= CL_MISC; k++) ng += (cnt[k] + CL_TRIS - 1u) / CL_TRIS;
+    if (!order) return ng;
+    unsigned at[CL_MISC + 1u], run = 0;
+    for (unsigned k = 0; k <= CL_MISC; k++) { at[k] = run; run += cnt[k]; }
+    for (unsigned t = 0; t < nt; t++) {
+        const unsigned k = cnt[key[t]] ? key[t] : CL_MISC;
+        key[t] = (uint8_t)k;   /* what the group is, for the cone */
+        order[at[k]++] = t;
+    }
+    unsigned g = 0, pos = 0;
+    for (unsigned k = 0; k <= CL_MISC; k++)
+        for (unsigned left = cnt[k]; left;) {
+            const unsigned take = left < CL_TRIS ? left : CL_TRIS;
+            gstart[g++] = pos;
+            pos += take; left -= take;
+        }
+    gstart[g] = nt;
+    return g;
+}
+
+/* The bounding sphere and back-face cone of triangles order[g0..g1), packed so that every rounding makes the test more cautious. */
+static void cluster_bounds(const Rms *r, const RmsBatch *b, const uint32_t *order, unsigned g0, unsigned g1, int cone, ClCull *o)
+{
+    const RmsVert *bv = r->verts + b->first_vert;
+    const uint16_t *ix = r->indices + b->first_index;
+    float ext[3];
+    for (int k = 0; k < 3; k++) ext[k] = (b->maxs[k] - b->mins[k]) * (1.0f / 65535.0f);
+    float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f }, sum[3] = { 0, 0, 0 };
+    for (unsigned i = g0; i < g1; i++) {
+        float p[3][3], n[3];
+        tri_pos(b, ext, bv, ix, order[i], p);
+        for (int j = 0; j < 3; j++)
+            for (int k = 0; k < 3; k++) { if (p[j][k] < lo[k]) lo[k] = p[j][k]; if (p[j][k] > hi[k]) hi[k] = p[j][k]; }
+        if (tri_normal(p, n)) { sum[0] += n[0]; sum[1] += n[1]; sum[2] += n[2]; }
+    }
+    float c[3];
+    for (int k = 0; k < 3; k++) {
+        const float m = (lo[k] + hi[k]) * 0.5f * 20.0f;   /* 0.05 m steps */
+        int q = (int)(m < 0 ? m - 0.5f : m + 0.5f);
+        if (q > 32767) q = 32767;
+        if (q < -32767) q = -32767;
+        o->c[k] = (int16_t)q;
+        c[k] = (float)q * 0.05f;
+    }
+    float r2 = 0.0f;
+    for (unsigned i = g0; i < g1; i++) {
+        float p[3][3];
+        tri_pos(b, ext, bv, ix, order[i], p);
+        for (int j = 0; j < 3; j++) {
+            const float d0 = p[j][0] - c[0], d1 = p[j][1] - c[1], d2 = p[j][2] - c[2];
+            const float d = d0 * d0 + d1 * d1 + d2 * d2;
+            if (d > r2) r2 = d;
+        }
+    }
+    const float rm = sqrtf(r2) + 0.01f;
+    unsigned rq = (unsigned)(rm * 100.0f) + 1u;
+    o->cosa = 0; o->k = 32767; o->a[0] = o->a[1] = o->a[2] = 0;
+    if (rq > 65534u) { o->r = 0; return; }   /* too big for the packing: always sent */
+    o->r = (uint16_t)rq;
+    const float rr = (float)rq * 0.01f;
+    const float l = sqrtf(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]);
+    if (!cone || l < 1e-6f) return;
+    int16_t aq[3];
+    float a[3];
+    for (int k = 0; k < 3; k++) { aq[k] = (int16_t)(int)(sum[k] / l * 32767.0f + (sum[k] < 0 ? -0.5f : 0.5f)); a[k] = (float)aq[k] * (1.0f / 32767.0f); }
+    float mu = 2.0f, kk = -1e30f;
+    for (unsigned i = g0; i < g1; i++) {
+        float p[3][3], n[3];
+        tri_pos(b, ext, bv, ix, order[i], p);
+        if (!tri_normal(p, n)) continue;
+        const float d = n[0] * a[0] + n[1] * a[1] + n[2] * a[2];
+        if (d < mu) mu = d;
+        const float g = n[0] * (c[0] - p[0][0]) + n[1] * (c[1] - p[0][1]) + n[2] * (c[2] - p[0][2]);
+        if (g > kk) kk = g;
+    }
+    mu -= 1e-3f;   /* the axis is not exactly unit length, and cos(alpha) is rounded down */
+    if (mu > 0.02f) {
+        float kq = (kk + 0.005f) / rr * 32767.0f;
+        if (kq > 32767.0f) kq = 32767.0f;
+        if (kq < -32767.0f) kq = -32767.0f;
+        o->a[0] = aq[0]; o->a[1] = aq[1]; o->a[2] = aq[2];
+        o->cosa = (uint16_t)(mu * 65535.0f);
+        o->k = (int16_t)(int)ceilf(kq);
+    }
+}
+
+/* With unit normals n_i (front-facing when n_i . (eye - p_i) > 0), a = the mean direction, cos(alpha) = min n_i . a and
+ * K = max n_i . (c - p_i): for w = eye - c every triangle has n_i . (eye - p_i) = n_i . w + n_i . (c - p_i)
+ * <= |w| cos(max(0, angle(a, w) - alpha)) + K, which is not positive when cos(alpha) (a . w) + sin(alpha) sqrt(|w|^2 - (a . w)^2) + K <= 0:
+ * then no triangle of the cluster faces the eye. */
+static inline int cluster_back(const ClCull *c, float rr, float wx, float wy, float wz)
+{
+    const float cosa = (float)c->cosa * (1.0f / 65535.0f), k = (float)c->k * rr * (1.0f / 32767.0f);
+    const float aw = ((float)c->a[0] * wx + (float)c->a[1] * wy + (float)c->a[2] * wz) * (1.0f / 32767.0f);
+    if (cosa * aw + k > 0.0f) return 0;
+    float t = wx * wx + wy * wy + wz * wz - aw * aw;
+    if (t < 0.0f) t = 0.0f;
+    const float sina = sqrtf(1.0f - cosa * cosa);
+    return cosa * aw + sina * sqrtf(t) + k <= 0.0f;
+}
+
 int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
 {
+    g_ctri = NULL; g_cbase = NULL;
     g_strips = g_want_strips && GFX_CLASSIC;   /* the other look lights each face by itself: corners could not be shared */
     g_n_batches = r->n_batches;
     g_first = (uint32_t *)arena_alloc(perm, sizeof(uint32_t) * (g_n_batches + 1), 16);
@@ -124,25 +325,88 @@ int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
      * the arena, which is left free again afterwards: the streams and it together are smaller than the lists' streams. */
     uint16_t *s_vert = NULL;
     uint8_t *s_flag = NULL;
+    uint32_t *c_order = NULL, *c_gstart = NULL;
+    uint8_t *c_key = NULL;
+    ClCull *c_rec = NULL;
+    uint32_t ncl = 0;
     if (g_strips) {
+        /* Clusters: batch_groups only counts them first, so that their small tables and the strips' scratch can be sized. */
+        uint32_t maxnt = 1;
+        g_bcl = (uint32_t *)arena_alloc(perm, sizeof(uint32_t) * (g_n_batches + 1), 16);
+        if (!g_bcl) return 0;
+        uint8_t *count_key = NULL;
+        for (uint32_t i = 0; i < g_n_batches; i++) { const unsigned nt = r->batches[i].n_indices / 3u; if (nt > maxnt) maxnt = nt; }
+        const size_t mark = arena_mark(perm);
+        count_key = (uint8_t *)arena_alloc(perm, maxnt, 16);
+        if (!count_key) return 0;
         size_t bound = 0;
-        for (uint32_t i = 0; i < g_n_batches; i++) bound += r->batches[i].n_indices + 8u;   /* every triangle on its own, padded */
-        const size_t need = (bound * 3u + 63u) & ~(size_t)63u;
+        for (uint32_t i = 0; i < g_n_batches; i++) {
+            const RmsBatch *b = &r->batches[i];
+            g_bcl[i] = ncl;
+            const int plain = i >= r->n_world_batches || keeps_order(r, b) || b->n_indices / 3u <= 1u;
+            const unsigned ng = plain ? 0u : batch_groups(r, b, count_key, NULL, NULL);
+            if (ng > g_max_cl) g_max_cl = ng;
+            ncl += ng;
+            bound += b->n_indices + 3u * ng + 8u;   /* every triangle on its own, plus each cluster's padding */
+        }
+        g_bcl[g_n_batches] = ncl;
+        arena_reset_to(perm, mark);
+        g_clnv = (uint8_t *)arena_alloc(perm, ncl ? ncl : 1, 16);
+        g_clnt = (uint8_t *)arena_alloc(perm, ncl ? ncl : 1, 16);
+        g_keep = (uint8_t *)arena_alloc(perm, g_max_cl ? g_max_cl : 1, 16);
+        if (!g_clnv || !g_clnt || !g_keep) return 0;
+        if (maxnt < 65536u) {   /* the triangle lists that let the EE clip only the clusters that need it; without them it clips whole batches */
+            size_t ct = 0;
+            for (uint32_t i = 0; i < g_n_batches; i++) if (g_bcl[i + 1] != g_bcl[i]) ct += r->batches[i].n_indices / 3u;
+            g_cbase = (uint32_t *)arena_alloc(perm, sizeof(uint32_t) * (g_n_batches + 1), 16);
+            g_ctri = g_cbase ? (uint16_t *)arena_alloc(perm, sizeof(uint16_t) * (ct ? ct : 1), 16) : NULL;
+            if (!g_ctri) g_cbase = NULL;
+        }
+        size_t need = bound * 3u + (size_t)maxnt * 9u + 8u + sizeof(ClCull) * (size_t)ncl + 128u;
+        need = (need + 63u) & ~(size_t)63u;
         if (need + 64u > perm->size - perm->used) g_strips = 0;
         else {
             uint8_t *end = (uint8_t *)(((uintptr_t)perm->base + perm->size - need) & ~(uintptr_t)15u);
             s_vert = (uint16_t *)(void *)end;
             s_flag = end + bound * 2u;
+            c_key = s_flag + bound;
+            c_order = (uint32_t *)(void *)(((uintptr_t)(c_key + maxnt) + 3u) & ~(uintptr_t)3u);
+            c_gstart = c_order + maxnt;
+            c_rec = (ClCull *)(void *)(((uintptr_t)(c_gstart + maxnt + 2u) + 3u) & ~(uintptr_t)3u);
         }
     }
-    uint32_t total = 0;
+    uint32_t total = 0, ctot = 0;
     for (uint32_t i = 0; i < g_n_batches; i++) {
         const RmsBatch *b = &r->batches[i];
         uint32_t t = b->n_indices / 3;
         g_first[i] = total;
-        g_tris[i] = g_strips ? strip_build(r->indices + b->first_index, t, keeps_order(r, b), s_vert + total, s_flag + total) : (t + 3u) & ~3u;
+        if (g_cbase) g_cbase[i] = ctot;
+        if (g_strips) {
+            const int plain = i >= r->n_world_batches || keeps_order(r, b) || t <= 1u;
+            if (plain) {
+                g_tris[i] = strip_build(r->indices + b->first_index, t, keeps_order(r, b), s_vert + total, s_flag + total);
+            } else {
+                const unsigned ng = batch_groups(r, b, c_key, c_order, c_gstart);
+                unsigned off = 0;
+                for (unsigned g = 0; g < ng; g++) {
+                    uint16_t tmp[3u * CL_TRIS];
+                    const unsigned n = c_gstart[g + 1] - c_gstart[g];
+                    for (unsigned k = 0; k < n; k++)
+                        for (unsigned j = 0; j < 3; j++) tmp[3u * k + j] = r->indices[b->first_index + 3u * c_order[c_gstart[g] + k] + j];
+                    const unsigned nv = strip_build(tmp, n, 0, s_vert + total + off, s_flag + total + off);
+                    cluster_bounds(r, b, c_order, c_gstart[g], c_gstart[g + 1], c_key[c_order[c_gstart[g]]] != CL_MISC, &c_rec[g_bcl[i] + g]);
+                    g_clnv[g_bcl[i] + g] = (uint8_t)nv;
+                    g_clnt[g_bcl[i] + g] = (uint8_t)n;
+                    off += nv;
+                }
+                if (g_ctri) { for (unsigned p = 0; p < c_gstart[ng]; p++) g_ctri[ctot + p] = (uint16_t)c_order[p]; ctot += c_gstart[ng]; }
+                g_tris[i] = off;
+            }
+        } else
+            g_tris[i] = (t + 3u) & ~3u;
         total += g_tris[i];
     }
+    if (g_cbase) g_cbase[g_n_batches] = ctot;
     g_total_tris = total;
     const size_t corners = g_strips ? total : (size_t)total * 3;
     g_pos = (uint8_t *)arena_alloc(perm, corners * 8, 64);
@@ -159,6 +423,14 @@ int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
     if (g_strips) {
         if (perm->base + perm->used > (uint8_t *)s_vert) { printf("vu1w: no room to build the strips\n"); return 0; }
         for (uint32_t bi = 0; bi < g_n_batches; bi++) fill_strip(r, bi, s_vert + g_first[bi], s_flag + g_first[bi], g_tris[bi]);
+        {   /* the culling data stays only if it fits below the scratch it is copied from; the clusters are then drawn without it */
+            const size_t bytes = sizeof(ClCull) * (size_t)ncl;
+            if (ncl && perm->base + perm->used + bytes + 16u <= (uint8_t *)s_vert) {
+                g_clc = (ClCull *)arena_alloc(perm, bytes, 16);
+                if (g_clc) memcpy(g_clc, c_rec, bytes);
+            }
+            printf("vu1w: %u clusters in %u batches, culling data %s (%u KiB)\n", (unsigned)ncl, (unsigned)g_n_batches, g_clc ? "kept" : "dropped, no room", (unsigned)(bytes / 1024u));
+        }
     } else
     for (uint32_t bi = 0; bi < g_n_batches; bi++) {
         const RmsBatch *b = &r->batches[bi];
@@ -216,19 +488,22 @@ int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
 
 /* ------------------------------------------------------------------ chain building */
 
+static inline void put_tag(uint64_t tag, uint32_t v0, uint32_t v1)
+{
+    sq2(&g_tags_w[g_ntags++], tag, (uint64_t)v0 | ((uint64_t)v1 << 32));
+}
+
 static int push(uint64_t tag, uint32_t v0, uint32_t v1)
 {
     if (g_ntags >= TAG_CAP)
         return 0;
-    g_tags_w[g_ntags].tag = tag;
-    g_tags_w[g_ntags].vif[0] = v0;
-    g_tags_w[g_ntags].vif[1] = v1;
-    g_ntags++;
+    put_tag(tag, v0, v1);
     return 1;
 }
 
 void vu1w_set_skip_same(int on) { g_skip_same = on; }
 void vu1w_set_fast(int on) { g_fast_code = on; }
+void vu1w_set_pipe(int on) { g_pipe_code = on; }
 
 const uint8_t *vu1w_colors(uint32_t bi) { return g_strips ? NULL : g_col + (size_t)g_first[bi] * 12; }
 
@@ -242,16 +517,18 @@ void vu1w_begin(void)
     g_start = g_ntags;
     g_have_state = 0;
     g_pend_tris = g_pend_chunks = g_pend_batches = 0;
-    const uint32_t *code = g_strips ? vu1_world_strip_code : g_fast_code ? vu1_world_fast_code : vu1_world_code;
-    const unsigned n_instr = (unsigned)(g_strips ? sizeof vu1_world_strip_code : g_fast_code ? sizeof vu1_world_fast_code : sizeof vu1_world_code) / 8u;
+    const int pipe = g_strips && g_pipe_code;
+    const int pipe2 = pipe && g_pipe_code == 2;
+    const uint32_t *code = pipe2 ? vu1_world_pipe2_code : pipe ? vu1_world_pipe_code : g_strips ? vu1_world_strip_code : g_fast_code ? vu1_world_fast_code : vu1_world_code;
+    const unsigned n_instr = (unsigned)(pipe2 ? sizeof vu1_world_pipe2_code : pipe ? sizeof vu1_world_pipe_code : g_strips ? sizeof vu1_world_strip_code : g_fast_code ? sizeof vu1_world_fast_code : sizeof vu1_world_code) / 8u;
     push(DMATAG((n_instr + 1u) / 2u, DMA_ID_REF, code), VIF_NOP, VIF_MPG(n_instr, 0));
     push(DMATAG(0, DMA_ID_CNT, 0), VIF_BASE(0), VIF_OFFSET(BUF_OFFSET));
     push(DMATAG(0, DMA_ID_CNT, 0), VIF_STCYCL(1, 1), VIF_NOP);
 }
 
-static void setv(QW *q, float x, float y, float z, float w)
+static inline void setv(QW *q, float x, float y, float z, float w)
 {
-    memcpy(&q->w[0], &x, 4); memcpy(&q->w[1], &y, 4); memcpy(&q->w[2], &z, 4); memcpy(&q->w[3], &w, 4);
+    sq2(q, (uint64_t)fbits(x) | ((uint64_t)fbits(y) << 32), (uint64_t)fbits(z) | ((uint64_t)fbits(w) << 32));
 }
 
 static void cam_of(const Vu1View *v, const float s[3], float out[3])
@@ -280,91 +557,246 @@ int vu1w_batch_safe(const Vu1View *v, const RmsBatch *b)
     return (fabsf(c[1]) + ay) * v->fy <= v->guard_px * z * 0.98f;
 }
 
-static void adpair(QW *q, uint64_t data, uint32_t reg)
+/* What the last vu1w_add_batch found: -1 unknown (no cluster data: use the box test), 0 every cluster it sent is inside the near limit and the
+ * guard band, 1 some cluster may cross them. */
+static int g_last_cross = -1;
+
+/* 1 when the VU1 drew the whole of what it was given of the batch just added, so the EE has nothing to clip: the box test, or with cluster
+ * data only the clusters that were really sent (a floor batch that runs behind the camera is mostly not sent). */
+int vu1w_last_batch_safe(const Vu1View *v, const RmsBatch *b)
 {
-    q->w[0] = (uint32_t)data; q->w[1] = (uint32_t)(data >> 32); q->w[2] = reg; q->w[3] = 0;
+    return g_last_cross < 0 ? vu1w_batch_safe(v, b) : !g_last_cross;
 }
 
+/* The triangles the EE has to look at for the batch just added (those of the clusters that may cross the near limit or the guard band),
+ * or NULL when it has to look at the whole batch. */
+const uint16_t *vu1w_ee_tris(unsigned *n)
+{
+    if (!g_ee_ok) return NULL;
+    *n = g_ee_n;
+    return g_ee_list;
+}
+
+static inline void adpair(QW *q, uint64_t data, uint32_t reg)
+{
+    sq2(q, data, (uint64_t)reg);
+}
+
+#define VU1_STATS 0   /* diagnostic: what share of the triangles sent to VU1 is drawn (EE-side counting, slow; PCSX2 only) */
+#if VU1_STATS
+static struct { double tris, back, off, vis, chunks, chunks_alive, batches, batches_alive; unsigned long printed; } g_vs;
+static void vstats_batch(const Vu1View *v, const Rms *r, uint32_t bi)
+{
+    const RmsBatch *b = &r->batches[bi];
+    const RmsVert *bv = r->verts + b->first_vert;
+    const uint16_t *idx = r->indices + b->first_index;
+    const unsigned nt = b->n_indices / 3u;
+    const float S = v->world_scale;
+    const float ext[3] = { (b->maxs[0] - b->mins[0]) * (1.0f / 65535.0f), (b->maxs[1] - b->mins[1]) * (1.0f / 65535.0f), (b->maxs[2] - b->mins[2]) * (1.0f / 65535.0f) };
+    int batch_alive = 0, chunk_alive = 0;
+    for (unsigned t = 0; t < nt; t++) {
+        float x[3], y[3];
+        int behind = 0;
+        for (int k = 0; k < 3; k++) {
+            const RmsVert *q = &bv[idx[3 * t + k]];
+            const float sc[3] = { (b->mins[0] + q->p[0] * ext[0]) * S, (b->mins[2] + q->p[2] * ext[2]) * S, (b->mins[1] + q->p[1] * ext[1]) * S };
+            float c[3];
+            cam_of(v, sc, c);
+            if (c[2] < v->near_z) { behind = 1; c[2] = v->near_z; }
+            x[k] = v->cx + v->fx * c[0] / c[2];
+            y[k] = v->cy - v->fy * c[1] / c[2];
+        }
+        int alive = 0;
+        const float cz = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+        if (!behind && cz <= 0.0f) g_vs.back += 1.0;
+        else if ((x[0] < 0 && x[1] < 0 && x[2] < 0) || (x[0] > 2 * v->cx && x[1] > 2 * v->cx && x[2] > 2 * v->cx) ||
+                 (y[0] < 0 && y[1] < 0 && y[2] < 0) || (y[0] > 2 * v->cy && y[1] > 2 * v->cy && y[2] > 2 * v->cy)) g_vs.off += 1.0;
+        else { g_vs.vis += 1.0; alive = 1; }
+        g_vs.tris += 1.0;
+        batch_alive |= alive;
+        chunk_alive |= alive;
+        if (t % 36u == 35u || t + 1u == nt) { g_vs.chunks += 1.0; g_vs.chunks_alive += chunk_alive; chunk_alive = 0; }
+    }
+    g_vs.batches += 1.0; g_vs.batches_alive += batch_alive;
+    if (g_vs.tris > 4.0e6) {
+        printf("vstats: of %.0f triangles sent to VU1: back-facing %.1f%%, off screen %.1f%%, drawn %.1f%%; batches with something drawn %.1f%% (%.0f), chunks of 36 triangles with something drawn %.1f%%" "\n",
+               g_vs.tris, 100.0 * g_vs.back / g_vs.tris, 100.0 * g_vs.off / g_vs.tris, 100.0 * g_vs.vis / g_vs.tris,
+               100.0 * g_vs.batches_alive / g_vs.batches, g_vs.batches, 100.0 * g_vs.chunks_alive / g_vs.chunks);
+        memset(&g_vs, 0, sizeof g_vs);
+    }
+}
+#endif
+
+#define TAG(tag_, v0_, v1_) sq2(tw++, (tag_), (uint64_t)(v0_) | ((uint64_t)(v1_) << 32))
 int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
 {
     const RmsBatch *b = &r->batches[bi];
     const uint32_t ntri = g_tris[bi];
+    g_last_cross = -1;
+    g_ee_n = 0;
+    g_ee_ok = 0;
     if (ntri == 0)
         return 1;
+#if VU1_STATS
+    vstats_batch(v, r, bi);
+#endif
     const uint32_t per_run = g_strips ? STRIP_RUN : T_MAX;   /* ntri counts vertices with strips */
-    const uint32_t chunks = (ntri + per_run - 1u) / per_run;
+    uint32_t chunks = (ntri + per_run - 1u) / per_run;
+    uint32_t kept_tris = b->n_indices / 3u;
+    unsigned ncl = 0;
+    const uint8_t *clnv = NULL, *clnt = NULL;
+    const ClCull *clc = NULL;
+    if (g_strips && g_bcl[bi + 1] != g_bcl[bi]) {
+        /* A batch of clusters: each is its own run(s). Not sent: those facing away from the eye, those wholly off the screen. */
+        ncl = g_bcl[bi + 1] - g_bcl[bi];
+        clnv = g_clnv + g_bcl[bi]; clnt = g_clnt + g_bcl[bi];
+        clc = g_clc && g_cl_on ? g_clc + g_bcl[bi] : NULL;
+        chunks = 0;
+        kept_tris = 0;
+        int cross = clc ? 0 : -1, ee_over = 0;
+        unsigned toff = 0;
+        float tx = 0, ty = 0, nx = 0, ny = 0;
+        if (clc) { tx = v->cx / v->fx; ty = v->cy / v->fy; nx = sqrtf(1.0f + tx * tx); ny = sqrtf(1.0f + ty * ty); }
+        for (unsigned k = 0; k < ncl; k++) {
+            int keep = 1, ck = 0;
+            if (clc && clc[k].r) {
+                const float rr = (float)clc[k].r * 0.01f;
+                const float c[3] = { (float)clc[k].c[0] * 0.05f, (float)clc[k].c[1] * 0.05f, (float)clc[k].c[2] * 0.05f };
+                if (cluster_back(&clc[k], rr, v->pos[0] - c[0], v->pos[1] - c[1], v->pos[2] - c[2])) {
+                    keep = 0;
+                } else {
+                    float cc[3];
+                    cam_of(v, c, cc);
+                    if (cc[0] + tx * cc[2] < -rr * nx || -cc[0] + tx * cc[2] < -rr * nx || cc[1] + ty * cc[2] < -rr * ny || -cc[1] + ty * cc[2] < -rr * ny ||
+                        cc[2] + rr < v->near_z) keep = 0;
+                    else {   /* sent: can any of it cross the near limit or the guard band (the box test of vu1w_batch_safe, per cluster)? */
+                        const float rs = rr + 0.02f, zf = cc[2] - rs;
+                        if (zf < v->near_z * 1.02f || (fabsf(cc[0]) + rs) * v->fx > v->guard_px * zf * 0.98f ||
+                            (fabsf(cc[1]) + rs) * v->fy > v->guard_px * zf * 0.98f) cross = ck = 1;
+                    }
+                }
+            } else if (clc) cross = ck = 1;   /* no bounds for this one: assume it may cross */
+            if (keep && ck && g_ctri) {
+                if (g_ee_n + clnt[k] > EE_LIST_CAP) ee_over = 1;
+                else for (unsigned j = 0; j < clnt[k]; j++) g_ee_list[g_ee_n++] = g_ctri[g_cbase[bi] + toff + j];
+            }
+            toff += clnt[k];
+            g_keep[k] = (uint8_t)keep;
+            if (keep) { chunks += (clnv[k] + STRIP_RUN - 1u) / STRIP_RUN; kept_tris += clnt[k]; }
+        }
+        g_last_cross = cross;
+        g_ee_ok = g_ctri && cross >= 0 && !ee_over;
+        g_cl_seen += ncl;
+        if (chunks == 0) g_cl_culled += ncl;
+        if (chunks == 0) return 1;
+    }
     if (g_nblk + BLK_QW > BLK_QW * MAX_BATCHES_PER_CHAIN || g_ntags + 3u + 5u * chunks + 2u > TAG_CAP)
         return 0;
     QW *blk = &g_blk_w[g_nblk];   /* written in address order, never read */
-    g_nblk += BLK_QW;
 
-    /* GS state: TEX0, TEX1, MIPTBP1, CLAMP, TEST, ALPHA as one A+D packet (tag + 6 registers). */
-    blk[0].w[0] = 6u | 0x8000u; blk[0].w[1] = 1u << 28; blk[0].w[2] = 0xEu; blk[0].w[3] = 0;
-    adpair(&blk[1], m->tex0, 0x06);
-    adpair(&blk[2], m->tex1, 0x14);
-    adpair(&blk[3], m->clamp, 0x08);
-    adpair(&blk[4], m->test, 0x47);
-    adpair(&blk[5], m->alpha, 0x42);
-    adpair(&blk[6], m->miptbp1, 0x34);
+    /* What stays the same from one batch of a material run to the next is not written or sent again: the GS state (a DIRECT packet)
+     * and the constants 905..909 (GIF tag, screen offset, guard band, fade). VU data memory keeps them until they are replaced, and
+     * the chain restarts with have_state = 0. Only 900..904 (the batch's own axes, origin and UV scale) are sent for every batch.
+     * Block layout: 0..4 batch constants; 5..11 GS state; 12..16 run constants (the last two only when sent). */
+    const uint64_t prim = g_strips ? (m->prim & ~(uint64_t)7u) | 4u : m->prim;   /* 4 = triangle strip */
+    const uint64_t state[6] = { m->tex0, m->tex1, m->clamp, m->test, m->alpha, m->miptbp1 };
+    RunKey key;
+    {
+        union { float f[2]; uint64_t u; } a, b2, c;
+        a.f[0] = m->fade_a; a.f[1] = m->fade_b;
+        b2.f[0] = v->cx; b2.f[1] = v->cy;
+        c.f[0] = v->za; c.f[1] = v->guard_px;
+        key.w[0] = prim; key.w[1] = (uint64_t)(uint32_t)m->zbias; key.w[2] = a.u; key.w[3] = b2.u; key.w[4] = c.u;
+    }
+    /* near_z is part of the key through the guard/fade constants; it changes with the view only, which also changes cx..guard_px
+     * for the props' per-instance views, so it is folded in below. */
+    uint32_t nz;
+    memcpy(&nz, &v->near_z, 4);
+    key.w[1] |= (uint64_t)nz << 32;
+    DmaTag *tw = g_tags_w + g_ntags;
+    const int state_same = g_skip_same && g_have_state && ((state[0] ^ g_last_state[0]) | (state[1] ^ g_last_state[1]) | (state[2] ^ g_last_state[2]) |
+                                                          (state[3] ^ g_last_state[3]) | (state[4] ^ g_last_state[4]) | (state[5] ^ g_last_state[5])) == 0;
+    const int run_same = state_same && ((key.w[0] ^ g_last_key.w[0]) | (key.w[1] ^ g_last_key.w[1]) | (key.w[2] ^ g_last_key.w[2]) |
+                                        (key.w[3] ^ g_last_key.w[3]) | (key.w[4] ^ g_last_key.w[4])) == 0;
+    g_nblk += run_same ? 5u : BLK_QW;
 
-    /* Constants (VU data memory 900..909). */
-    QW *k = &blk[7];
     const float S = v->world_scale;
     float ext[3];
     for (int i = 0; i < 3; i++) ext[i] = (b->maxs[i] - b->mins[i]) * (1.0f / 65535.0f);
     /* Batch-local integer axes (px, py, pz) in CoD4 world map to scene axes (0, 2, 1). */
     const int axis[3] = { 0, 2, 1 };
     const float *basis[3] = { v->right, v->up, v->fwd };   /* camera x, y, z rows of the rotation */
+    const float fx16 = 16.0f * v->fx, fy16 = -16.0f * v->fy;   /* (16 * fx) * cx as before: same rounding */
     for (int c = 0; c < 3; c++) {
         const int sa = axis[c];
         const float f = S * ext[c];
         const float cx = basis[0][sa] * f, cy = basis[1][sa] * f, cz = basis[2][sa] * f;
-        setv(&k[c], 16.0f * v->fx * cx, -16.0f * v->fy * cy, 0.0f, cz);
+        setv(&blk[c], fx16 * cx, fy16 * cy, 0.0f, cz);
     }
     {
         float o[3] = { b->mins[0] * S, b->mins[2] * S, b->mins[1] * S }, c0[3];
         cam_of(v, o, c0);
-        setv(&k[3], 16.0f * v->fx * c0[0], -16.0f * v->fy * c0[1], v->zb, c0[2]);
+        setv(&blk[3], fx16 * c0[0], fy16 * c0[1], v->zb, c0[2]);
     }
-    setv(&k[4], b->uv_scale[0], b->uv_scale[1], 1.5f, 0.0f);   /* z: the strip program's winding factor */
-    k[5].w[0] = 0;
-    const uint64_t prim = g_strips ? (m->prim & ~(uint64_t)7u) | 4u : m->prim;   /* 4 = triangle strip */
-    k[5].w[1] = (uint32_t)((1u << 14) | (prim << 15)) | (3u << 28);
-    k[5].w[2] = 0x512u;   /* ST, RGBAQ, XYZ2 */
-    k[5].w[3] = 0;
-    setv(&k[6], (float)g_ox0 + 16.0f * v->cx, (float)g_oy0 + 16.0f * v->cy, v->za + (float)m->zbias, 0.0f);
-    setv(&k[7], 1.0f / (16.0f * v->guard_px), 1.0f / (16.0f * v->guard_px), 1.0f, 1.0f);
-    setv(&k[8], -m->fade_b, m->fade_a, 2.0f * v->near_z, 0.0f);
-    k[9].w[0] = 0x0022u;   /* reject: MAC flags Sz (back-facing) or Zz (degenerate / padding) of the screen-space cross z */
-    k[9].w[1] = m->fade_a != 1.0f || m->fade_b != 0.0f;   /* v2 only: work out the distance fade */
-    k[9].w[2] = k[9].w[3] = 0;
+    setv(&blk[4], b->uv_scale[0], b->uv_scale[1], 1.5f, 0.0f);   /* z: the strip program's winding factor */
 
-    const uint64_t state[6] = { m->tex0, m->tex1, m->clamp, m->test, m->alpha, m->miptbp1 };
-    if (g_skip_same && g_have_state && !memcmp(state, g_last_state, sizeof state)) {
-        /* The GS is already set up: only the microprogram has to be done before its constants change, not the drawing. */
-        push(DMATAG(0, DMA_ID_CNT, 0), VIF_FLUSHE, VIF_NOP);
-    } else {
-        push(DMATAG(0, DMA_ID_CNT, 0), VIF_FLUSH, VIF_NOP);   /* previous batch fully drawn before state changes */
-        push(DMATAG(7, DMA_ID_REF, blk), VIF_NOP, VIF_DIRECT(7));
-        memcpy(g_last_state, state, sizeof state);
-        g_have_state = 1;
+    if (!state_same) {
+        /* GS state: TEX0, TEX1, MIPTBP1, CLAMP, TEST, ALPHA as one A+D packet (tag + 6 registers). */
+        sq2(&blk[5], (uint64_t)(6u | 0x8000u) | ((uint64_t)(1u << 28) << 32), 0xEu);
+        adpair(&blk[6], m->tex0, 0x06);
+        adpair(&blk[7], m->tex1, 0x14);
+        adpair(&blk[8], m->clamp, 0x08);
+        adpair(&blk[9], m->test, 0x47);
+        adpair(&blk[10], m->alpha, 0x42);
+        adpair(&blk[11], m->miptbp1, 0x34);
+        for (int q = 0; q < 6; q++) g_last_state[q] = state[q];
     }
-    push(DMATAG(10, DMA_ID_REF, &blk[7]), VIF_STCYCL(1, 1), VIF_UNPACK(VIF_FMT_V4_32, 10, CONST_ADDR, 0, 0));
+    if (!run_same) {
+        QW *k = &blk[12];   /* constants 905..909 */
+        sq2(&k[0], (uint64_t)((uint32_t)((1u << 14) | (prim << 15)) | (3u << 28)) << 32, 0x512u);   /* GIF tag: ST, RGBAQ, XYZ2 */
+        setv(&k[1], (float)g_ox0 + 16.0f * v->cx, (float)g_oy0 + 16.0f * v->cy, v->za + (float)m->zbias, 0.0f);
+        setv(&k[2], 1.0f / (16.0f * v->guard_px), 1.0f / (16.0f * v->guard_px), 1.0f, 1.0f);
+        setv(&k[3], -m->fade_b, m->fade_a, 2.0f * v->near_z, 0.0f);
+        /* reject mask 0x22: MAC flags Sz (back-facing) or Zz (degenerate / padding) of the screen-space cross z; then the v2-only
+         * "work out the distance fade" word */
+        sq2(&k[4], 0x0022u | ((uint64_t)(m->fade_a != 1.0f || m->fade_b != 0.0f) << 32), 0);
+        g_last_key = key;
+    }
+    g_have_state = 1;
+
+    if (state_same) {
+        /* The GS is already set up: only the microprogram has to be done before its constants change, not the drawing. */
+        TAG(DMATAG(0, DMA_ID_CNT, 0), VIF_FLUSHE, VIF_NOP);
+    } else {
+        TAG(DMATAG(0, DMA_ID_CNT, 0), VIF_FLUSH, VIF_NOP);   /* previous batch fully drawn before state changes */
+        TAG(DMATAG(7, DMA_ID_REF, &blk[5]), VIF_NOP, VIF_DIRECT(7));
+    }
+    if (!run_same)
+        TAG(DMATAG(5, DMA_ID_REF, &blk[12]), VIF_STCYCL(1, 1), VIF_UNPACK(VIF_FMT_V4_32, 5, CONST_ADDR + 5, 0, 0));
+    TAG(DMATAG(5, DMA_ID_REF, &blk[0]), VIF_STCYCL(1, 1), VIF_UNPACK(VIF_FMT_V4_32, 5, CONST_ADDR, 0, 0));
 
     const size_t at = (size_t)g_first[bi] * (g_strips ? 1u : 3u);
-    const uint8_t *pp = g_pos + at * 8, *pu = g_uv + at * 4, *pc = g_col + at * 4;
-    for (uint32_t done = 0; done < ntri; done += per_run) {
-        const uint32_t t = ntri - done < per_run ? ntri - done : per_run;   /* multiple of 4 */
-        const uint32_t nv = g_strips ? t : 3u * t;
-        push(DMATAG(0, DMA_ID_CNT, 0), VIF_STCYCL(1, 1), 0x04000000u | t);                         /* ITOP t */
-        push(DMATAG(nv / 2, DMA_ID_REF, pp), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_16, nv, 0, 1, 1));
-        push(DMATAG(nv / 4, DMA_ID_REF, pu), VIF_NOP, VIF_UNPACK(VIF_FMT_V2_16, nv, 72, 1, 0));
-        push(DMATAG(nv / 4, DMA_ID_REF, pc), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_8, nv, 144, 1, 1));
-        push(DMATAG(0, DMA_ID_CNT, 0), VIF_MSCAL(0), VIF_NOP);
-        pp += nv * 8; pu += nv * 4; pc += nv * 4;
-        g_pend_chunks++;
+    const uint8_t *pp0 = g_pos + at * 8, *pu0 = g_uv + at * 4, *pc0 = g_col + at * 4;
+    uint32_t cl_at = 0;
+    for (unsigned k = 0; k < (ncl ? ncl : 1u); k++) {
+        const uint32_t from = ncl ? cl_at : 0u, count = ncl ? clnv[k] : ntri;
+        cl_at += ncl ? clnv[k] : 0u;
+        if (ncl && !g_keep[k]) { g_cl_culled++; continue; }
+        const uint8_t *pp = pp0 + (size_t)from * 8, *pu = pu0 + (size_t)from * 4, *pc = pc0 + (size_t)from * 4;
+        for (uint32_t done = 0; done < count; done += per_run) {
+            const uint32_t t = count - done < per_run ? count - done : per_run;   /* multiple of 4 */
+            const uint32_t nv = g_strips ? t : 3u * t;
+            TAG(DMATAG(0, DMA_ID_CNT, 0), VIF_STCYCL(1, 1), 0x04000000u | t);                         /* ITOP t */
+            TAG(DMATAG(nv / 2, DMA_ID_REF, pp), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_16, nv, 0, 1, 1));
+            TAG(DMATAG(nv / 4, DMA_ID_REF, pu), VIF_NOP, VIF_UNPACK(VIF_FMT_V2_16, nv, 72, 1, 0));
+            TAG(DMATAG(nv / 4, DMA_ID_REF, pc), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_8, nv, 144, 1, 1));
+            TAG(DMATAG(0, DMA_ID_CNT, 0), VIF_MSCAL(0), VIF_NOP);
+            pp += nv * 8; pu += nv * 4; pc += nv * 4;
+            g_pend_chunks++;
+        }
     }
-    g_pend_tris += g_strips ? b->n_indices / 3u : ntri;
+    g_ntags = (unsigned)(tw - g_tags_w);
+    g_pend_tris += g_strips ? kept_tris : ntri;
     g_pend_batches++;
     return 1;
 }

@@ -19,8 +19,8 @@ static unsigned g_frame_flip;
 /* Initial split of the block we obtain. These are the first illustrative numbers from the project
  * brief; they get replaced by measured values in docs/MEMORY_BUDGET.md. */
 static const struct { const char *name; size_t size; } k_plan[ARENA_COUNT] = {
-    [ARENA_PERM]   = { "perm",   KIB(3200) },
-    [ARENA_MAP]    = { "map",    KIB(21760) },
+    [ARENA_PERM]   = { "perm",   KIB(3584) },
+    [ARENA_MAP]    = { "map",    KIB(21376) },
     [ARENA_TEX]    = { "tex",    KIB(128) },   /* only the placeholder room textures (48 KiB) use it */
     [ARENA_FRAME0] = { "frame0", KIB(512) },
     [ARENA_FRAME1] = { "frame1", KIB(512) },

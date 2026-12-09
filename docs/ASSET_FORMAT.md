@@ -138,7 +138,7 @@ Written by `cod4ps2-convert sounds`: the 16-byte header ps2sdk `audsrv` expects 
 
 ## Player bodies (`<map>.plm`)
 
-Written by `cod4ps2-convert players --map NAME` (format "PLM2": four bodies, allies and axis in two levels of detail, 20 poses each with a muzzle point per pose, shared textures). The layout is documented at the top of `tools/asset_converter/src/players.rs` and checked on load by `src/renderer/players.c`. Derived from the install: never commit or share these files.
+Written by `cod4ps2-convert players --map NAME` (format "PLM2": six bodies, allies and axis in three levels of detail (the middle one is the near body simplified by the converter, appended last; a four-body file from an older converter still loads and has no middle level), 20 poses each with a muzzle point per pose, shared textures). The layout is documented at the top of `tools/asset_converter/src/players.rs` and checked on load by `src/renderer/players.c`. Derived from the install: never commit or share these files.
 
 ## Render export rules (2026-12-07)
 

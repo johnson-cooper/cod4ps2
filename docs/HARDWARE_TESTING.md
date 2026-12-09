@@ -27,3 +27,24 @@ Note: started from `mass:` or `mmce` the program loads its own pad and storage m
 - 2026-12-07, third and fourth runs: with a fixed address nothing was received; the console turned out not to be connected to the network (not a software fault). Once connected it joined.
 - 2026-12-07, fifth run: world geometry invisible until close; photos showed `VU1 STOP` (VIF1 DMAtag mismatch). Fixed by masking that error.
 - 2026-12-07, sixth run: walls and buildings draw; maintainer reports everything working. No frame-rate figures or map list recorded.
+
+## Benchmark procedure for optimization builds (written 2026-12-09, nothing here has been run on a console yet)
+
+Purpose: tell apart "the EE is the limit" from "VU1 / the GS is the limit", and compare an optimized build against the one before it on the same spot.
+
+1. Keep the previous ELF (for example `cod4ps2_0.0.7.elf`) next to the new one, each with the same `cod4ps2` data folder. Re-conversion is not needed for the changes listed in `OPTIMIZATION_REPORT.md` unless it says so.
+2. Pick one map and one fixed spot: join the same server, stand still at a spawn, face the same way (the spawns are the same each time the map loads), and let 30 seconds pass.
+3. OPTIONS > DEBUG OVERLAY: choose TIMING, photograph the panel. Then choose NO PIXELS (scene scissored to 2 x 2 pixels), wait 10 seconds, photograph again. A big drop in WAIT VU between the two means filling pixels is the limit; little change means the EE, VU1 or geometry transfer is.
+4. Repeat with the other ELF. Write down: console model (SCPH-xxxxx), video mode (NTSC or PAL), map, build, FPS, ms per frame, the three numbers on the CHAIN, CLIP and WAIT VU lines, vertical sync wait, batches.
+5. The log (`emulog` equivalent on a console is not available) line `vu1 wait: DMA / VU1/VIF / GIF drain` is only visible with a serial or ps2client console; if you have one, copy the line printed every 300 frames. The three numbers are sequential stages of the same wait (they add up to the wait), so they say where the wait ends, not which unit is slow: DMA = the chain is still being read; VU1/VIF = VU1 or VIF1 still busy; GIF drain = only the packet to the GS is still moving.
+6. Report photos, not impressions. A change counts as helping only if the frame-ms or the stage line moves by more than the variation between two photos of the same build.
+
+### Frame rate settings (0.0.8)
+OPTIONS has three switches, saved in `profile.txt`:
+- PLAYER MODELS: BALANCED (default) draws a 900-triangle body for players 3 to 7 m away and the full body (about 1,700 triangles) only closer; DETAILED draws the full body out to 7 m. The middle body is in the player files from the 0.0.8 converter; files from an older converter still load and have no middle body, so the two settings look the same until you convert again. Flag `M1`/`M0` on the first timing line.
+- DISTANT DETAIL: AUTO (default) lets props and decals give up detail while a frame is slow (props 6,000 to 3,000 triangles, decals and terrain blends about 8,000 to 3,500 triangles and 80 m to 35 m); it tightens only once the solid surfaces are down towards their floor and the frame is still above 31 ms, and relaxes below 27 ms. FULL never does. Flag `D1` when it is tightened.
+- HIDDEN CHECKS: FULL (default) looks for players behind walls every frame; HALF every other frame, so a player who steps out from behind a wall can show up 33 ms late. Flag `S1` for HALF.
+On from boot with no setting: the VU0 player body transform (B1), cluster culling in the VU1 world path (K1) and the per-cluster EE clip path. The VU0 clip transform stays off (C0): it is not bit for bit the FPU's and was never timed on a console. With a timing overlay up, SELECT+LEFT flips B, SELECT+RIGHT flips C and SELECT+UP flips K, for one-off comparisons (same spot, same players in view; WORLD, WAIT VU, PLYR and the `T` count are the numbers to read). The timing overlay holds the amount drawn still, so DISTANT DETAIL does nothing visible while it is up: photograph with the overlay off or compare on a heavy view. Cluster culling is lossless by design (only clusters facing away or wholly off screen are left out); PCSX2 showed one pose with 1% of pixels one colour step different (KNOWN_ISSUES).
+
+### Development build
+The text files that steered a test build (`map.txt` to pick the level, `view.txt` for fixed camera captures, `autojoin.txt`, `selftest.txt`) are only read when the program is compiled with `-DCOD4PS2_DEV`. A release build ignores them. The strip-program switch `pipe.txt` and the `body.txt`, `clip.txt`, `trace.txt` and `cluster.txt` options of the 0.0.7 development builds are gone (their defaults are above).

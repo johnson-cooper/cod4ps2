@@ -3,7 +3,7 @@
 //! written as one "PLM1" file per map. The output is derived from the user's install: it stays local.
 //!
 //! PLM2 (little-endian):
-//!   header  : "PLM2", u16 models (4: allies, axis, then the same two coarser), u16 frames,
+//!   header  : "PLM2", u16 models (6: allies, axis; the same two coarser; the same two at a middle detail), u16 frames,
 //!             u32 file size, u32 0                                                                   (16 B)
 //!   model   : u16 verts, u16 tris, u16 materials, u16 0, u32 materials, u32 vertices, u32 indices,
 //!             u32 frames (file offsets)                                                              (24 B each)
@@ -15,6 +15,7 @@
 //!
 //! Frames: 0 standing, 1..=8 run, 9 crouched, 10..=15 crouch run, 16 prone, 17..=19 falling dead.
 
+use crate::simplify::{Mesh, simplify};
 use crate::render::{Blend, PALETTE_BYTES, encode_texture, load_image};
 use crate::viewmodel::{Names, VERTEX, half, resolve, skin_surface};
 use assets::zone::xanim::XAnimParts;
@@ -44,6 +45,8 @@ fn pack(p: [f32; 3]) -> u32 {
 }
 /// Triangle budgets for body, head and rifle (the most detailed level of each that fits is taken): near, then far.
 const BUDGETS: [[usize; 3]; 2] = [[1750, 350, 500], [750, 200, 100]];
+/// The middle level is the near body, simplified to about this many triangles in total (the game has no level between).
+const MID_TRIS: usize = 900;
 
 #[derive(Default)]
 pub struct Library {
@@ -118,11 +121,13 @@ fn choose_lod(m: &XModel, budget: usize) -> usize {
     (0..n).find(|&l| lod_tris(m, l) <= budget).unwrap_or(n - 1)
 }
 
+#[derive(Clone)]
 struct Part {
     image: Option<String>,
     tris: Vec<[u16; 3]>,
 }
 
+#[derive(Clone)]
 struct Body {
     verts: Vec<u8>,
     frames: Vec<Vec<[f32; 3]>>,
@@ -227,6 +232,29 @@ fn build(lib: &Library, words: &[&str], gun: &str, budget: [usize; 3]) -> Result
     Ok(out)
 }
 
+/// The body with fewer triangles: the same vertices and poses, a subset of them, and the same textures.
+fn simplified(b: &Body, target: usize) -> Body {
+    let nv = b.verts.len() / 12;
+    let f32_at = |v: usize, o: usize| f32::from_le_bytes(b.verts[v * 12 + o..v * 12 + o + 4].try_into().unwrap());
+    let mut mesh = Mesh { frames: b.frames.clone(), uv: (0..nv).map(|v| [f32_at(v, 0), f32_at(v, 4)]).collect(), tris: Vec::new(), group: Vec::new() };
+    for (g, p) in b.parts.iter().enumerate() {
+        for t in &p.tris {
+            mesh.tris.push(t.map(usize::from));
+            mesh.group.push(g);
+        }
+    }
+    let (out, keep) = simplify(&mesh, target);
+    let mut parts: Vec<Part> = b.parts.iter().map(|p| Part { image: p.image.clone(), tris: Vec::new() }).collect();
+    for (t, g) in out.tris.iter().zip(&out.group) {
+        parts[*g].tris.push(t.map(|i| i as u16));
+    }
+    let mut verts = Vec::with_capacity(keep.len() * 12);
+    for &v in &keep {
+        verts.extend_from_slice(&b.verts[v * 12..v * 12 + 12]);
+    }
+    Body { verts, frames: out.frames, parts, names: format!("{} (simplified)", b.names), muzzle: b.muzzle.clone() }
+}
+
 pub struct Exported {
     pub bytes: Vec<u8>,
     pub summary: Vec<String>,
@@ -237,6 +265,10 @@ pub fn export(lib: &Library, vfs: &assets::vfs::Vfs) -> Result<Exported, String>
     for budget in BUDGETS {
         bodies.push(build(lib, &["usmc", "sas"], "weapon_m16_mp", budget)?);
         bodies.push(build(lib, &["arab", "russian", "opforce"], "weapon_ak47", budget)?);
+    }
+    for i in 0..2 {
+        let mid = simplified(&bodies[i], MID_TRIS);
+        bodies.push(mid);
     }
     let head = 16 + 24 * bodies.len();
     let mut data: Vec<u8> = Vec::new();

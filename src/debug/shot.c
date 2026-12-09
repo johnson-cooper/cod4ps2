@@ -17,7 +17,11 @@ void shot_init(Arena *scratch)
 {
     const size_t mark = arena_mark(scratch);
     void *data = NULL;
+#ifdef COD4PS2_DEV   /* development harness: cod4ps2/view.txt */
     const long len = fs_read_file("cod4ps2/view.txt", scratch, &data);
+#else
+    const long len = -1;
+#endif
     const char *s = len > 0 ? (const char *)data : NULL;
     while (s && *s && g_n < SHOT_MAX) {
         float *p = g_pose[g_n];

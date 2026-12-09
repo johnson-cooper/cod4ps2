@@ -3,17 +3,22 @@
 #include "renderer/fx.h"
 
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <gsInline.h>
 
 #include "core/common.h"
+#include "debug/perf.h"
 #include "filesystem/fs.h"
 #include "platform/gfx.h"
 
-#define PL_FILE_MAX KIB(768)
-#define PL_MODELS 4u            /* allies, axis, then the same two coarser */
+#define PL_FILE_MAX KIB(1024)
+#define PL_MODELS 6u            /* allies, axis; the same two coarser; the same two at a middle detail (a 4-model file has no middle) */
+#define PL_MID 3.0f             /* metres: the middle body from here, the detailed one only closer */
 #define PL_FAR 7.0f             /* metres (at the unzoomed field of view) beyond which the coarse body is used */
 #define PL_MAX_VERTS 3500u
 #define PL_MAX_MATS 4u
@@ -26,7 +31,9 @@
 
 typedef struct { float u, v; uint8_t light, pad[3]; } PlVert;
 typedef struct { uint16_t tex_w, tex_h, first_tri, tri_count; uint32_t tex_off; } PlMat;
-typedef struct { float sx, sy; uint32_t out; GSPRIMSTQPOINT g; } PlScreen;
+/* g starts at 16 and the whole is 64 bytes, so the VU0 path can write its three data words with plain aligned stores (the gsKit types are packed). */
+typedef struct { float sx, sy; uint32_t out, pad; GSPRIMSTQPOINT g; } __attribute__((aligned(16))) PlScreen;
+_Static_assert(offsetof(PlScreen, g) == 16 && sizeof(PlScreen) == 64, "PlScreen layout");
 enum { OUT_NEAR = 1, OUT_LEFT = 2, OUT_RIGHT = 4, OUT_ABOVE = 8, OUT_BELOW = 16, OUT_WILD = 32 };
 
 typedef struct {
@@ -35,9 +42,18 @@ typedef struct {
     const PlVert *vert;
     const uint16_t *idx;
     const uint32_t *frames;
+    const float *uvq;   /* per vertex (u, v, 1, 0), 16-byte aligned, for the VU0 path; NULL when it did not fit */
     GSTEXTURE tex[PL_MAX_MATS];
 } PlModel;
 
+#define PL_UVQ_MAX 9200u
+static float g_uvq[4u * PL_UVQ_MAX] __attribute__((aligned(16)));
+static unsigned g_uvq_used;
+static int g_pl_vu0;   /* the body vertices are transformed on VU0 (on from boot; SELECT+LEFT with a timing overlay up flips it) */
+void players_set_vu0(int on) { g_pl_vu0 = on; }
+static int g_pl_mid = 1;
+void players_set_mid(int on) { g_pl_mid = on; }   /* test: 0 draws the detailed body out to 7 m as before the middle level */
+static unsigned g_nmodels = 4u;
 static uint8_t *g_file;
 static PlScreen *g_scr;
 static GSPRIMSTQPOINT g_list[PL_STQ] __attribute__((aligned(16)));
@@ -49,6 +65,8 @@ int players_init(GSGLOBAL *gs, Arena *perm)
 {
     g_file = (uint8_t *)arena_alloc(perm, PL_FILE_MAX + 64, 64);
     g_scr = (PlScreen *)arena_alloc(perm, sizeof(PlScreen) * PL_MAX_VERTS, 16);
+    if (g_scr)
+        for (unsigned i = 0; i < PL_MAX_VERTS; i++) { g_scr[i].g.rgbaq.tag = GS_RGBAQ; g_scr[i].g.stq.tag = GS_ST; g_scr[i].g.xyz2.tag = GS_XYZ2; }   /* never change: the VU0 path leaves them alone */
     g_vram = gsKit_vram_alloc(gs, PL_VRAM, GSKIT_ALLOC_USERBUFFER);
     return g_file && g_scr && g_vram != GSKIT_ALLOC_ERROR;
 }
@@ -64,11 +82,13 @@ static int parse(long size)
     const uint8_t *f = g_file;
     uint16_t h[2];
     uint32_t total;
-    if (size < 16 + (long)PL_MODELS * 24 || memcmp(f, "PLM2", 4) != 0) return 0;
+    g_uvq_used = 0;
+    if (size < 16 + 4L * 24 || memcmp(f, "PLM2", 4) != 0) return 0;
     memcpy(h, f + 4, sizeof h);
     memcpy(&total, f + 8, sizeof total);
-    if (h[0] != PL_MODELS || h[1] != PL_FRAMES || total != (uint32_t)size) return 0;
-    for (unsigned k = 0; k < PL_MODELS; k++) {
+    if ((h[0] != 4u && h[0] != PL_MODELS) || h[1] != PL_FRAMES || total != (uint32_t)size || size < 16 + (long)h[0] * 24) return 0;
+    g_nmodels = h[0];
+    for (unsigned k = 0; k < g_nmodels; k++) {
         PlModel *m = &g_model[k];
         uint16_t c[4];
         uint32_t o[4];
@@ -82,6 +102,13 @@ static int parse(long size)
         m->vert = (const PlVert *)(f + o[1]);
         m->idx = (const uint16_t *)(f + o[2]);
         m->frames = (const uint32_t *)(f + o[3]);
+        m->uvq = NULL;
+        if (g_uvq_used + m->nv <= PL_UVQ_MAX) {
+            float *q = &g_uvq[4u * g_uvq_used];
+            for (unsigned i = 0; i < m->nv; i++) { q[4 * i] = m->vert[i].u; q[4 * i + 1] = m->vert[i].v; q[4 * i + 2] = 1.0f; q[4 * i + 3] = 0.0f; }
+            m->uvq = q;
+            g_uvq_used += m->nv;
+        }
         for (unsigned i = 0; i < 3u * m->nt; i++)
             if (m->idx[i] >= m->nv) return 0;
         for (unsigned i = 0; i < m->nm; i++) {
@@ -98,7 +125,7 @@ static int parse(long size)
 static void upload(GSGLOBAL *gs)
 {
     uint32_t at = g_vram;
-    for (unsigned k = 0; k < PL_MODELS; k++) {
+    for (unsigned k = 0; k < g_nmodels; k++) {
         PlModel *m = &g_model[k];
         for (unsigned i = 0; i < m->nm; i++) {
             const PlMat *mt = &m->mat[i];
@@ -144,7 +171,7 @@ void players_load(GSGLOBAL *gs, const char *map)
     }
     upload(gs);
     g_loaded = 1;
-    printf("players: %s, %u/%u tris near, %u/%u far\n", map, g_model[0].nt, g_model[1].nt, g_model[2].nt, g_model[3].nt);
+    printf("players: %s, %u/%u tris near, %u/%u far, %u/%u middle\n", map, g_model[0].nt, g_model[1].nt, g_model[2].nt, g_model[3].nt, g_nmodels > 4u ? g_model[4].nt : 0u, g_nmodels > 4u ? g_model[5].nt : 0u);
 }
 
 static inline void unpack(uint32_t v, float *x, float *y, float *z)
@@ -178,29 +205,10 @@ static void frames_for(const PlayerPose *p, unsigned *f0, unsigned *f1, float *t
     *f1 = base + (i + 1) % count;
 }
 
-/* One body; returns the triangles sent. */
-static unsigned draw_one(GSGLOBAL *gs, const SceneView *v, const PlayerPose *p, PlModel *m)
+static void body_scalar(GSGLOBAL *gs, const SceneView *v, const PlModel *m, unsigned nv, const uint32_t *a, const uint32_t *b, float t,
+                        const float mx[3], const float my[3], const float mz[3], const float tr[3])
 {
-    unsigned f0, f1;
-    float t;
-    frames_for(p, &f0, &f1, &t);
-    const uint32_t *a = m->frames + f0 * m->nv, *b = m->frames + f1 * m->nv;
-
-    /* model (x forward, y left, z up, inches) -> view (right, up, forward, metres): a 3x3 and a translation */
-    const float cy = cosf(p->yaw * 0.017453292f) * PL_UNIT, sy = sinf(p->yaw * 0.017453292f) * PL_UNIT;
-    const float axis_x[3] = { cy, 0.0f, sy }, axis_y[3] = { -sy, 0.0f, cy }, axis_z[3] = { 0.0f, PL_UNIT, 0.0f };   /* scene axes: (x, z-up, y) */
-    const float org[3] = { p->origin[0] * PL_UNIT - v->pos[0], p->origin[2] * PL_UNIT - v->pos[1], p->origin[1] * PL_UNIT - v->pos[2] };
-    const float *basis[3] = { v->right, v->up, v->fwd };
-    float mx[3], my[3], mz[3], tr[3];
-    for (int r = 0; r < 3; r++) {
-        const float *e = basis[r];
-        mx[r] = axis_x[0] * e[0] + axis_x[1] * e[1] + axis_x[2] * e[2];
-        my[r] = axis_y[0] * e[0] + axis_y[1] * e[1] + axis_y[2] * e[2];
-        mz[r] = axis_z[0] * e[0] + axis_z[1] * e[1] + axis_z[2] * e[2];
-        tr[r] = org[0] * e[0] + org[1] * e[1] + org[2] * e[2];
-    }
-
-    for (unsigned i = 0; i < m->nv; i++) {
+    for (unsigned i = 0; i < nv; i++) {
         float x, y, z;
         unpack(a[i], &x, &y, &z);
         if (t > 0.0f) {
@@ -232,6 +240,200 @@ static unsigned draw_one(GSGLOBAL *gs, const SceneView *v, const PlayerPose *p, 
         o->g.xyz2 = vertex_to_XYZ2(gs, sx, sy_, iz);
     }
 
+}
+
+/* The body vertices on VU0 (macro mode; nothing else in the program uses it). Per vertex: the two frames' packed positions become float
+ * vectors (the integers; the 1/16 and 1/8 steps and the -64/-16 offsets are folded into the matrix), are blended, rotated into the view,
+ * divided by depth, and turned into the screen position, the GS fixed-point x/y, the depth integer and s/t/q: about 20 vector operations
+ * where the scalar loop needs about 200 instructions. The VU rounds toward zero, so results differ from the FPU's in the last bits. */
+typedef union { float f[12]; int32_t i[12]; uint64_t q[6]; } PlOut __attribute__((aligned(16)));
+static float g_kc[36] __attribute__((aligned(16)));
+static PlOut g_out;
+
+static inline void vu0_load_consts(const float *kc)
+{
+    __asm__ volatile(
+        "lqc2 $vf1, 0(%[kc])\n"
+        "lqc2 $vf2, 16(%[kc])\n"
+        "lqc2 $vf3, 32(%[kc])\n"
+        "lqc2 $vf4, 48(%[kc])\n"
+        "lqc2 $vf5, 64(%[kc])\n"
+        "lqc2 $vf6, 80(%[kc])\n"
+        "lqc2 $vf7, 96(%[kc])\n"
+        "lqc2 $vf10, 112(%[kc])\n"
+        "lqc2 $vf20, 128(%[kc])\n"
+        :
+        : [kc] "r"(kc)
+        : "memory");
+}
+
+static inline void vu0_vertex(uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi, const float *uvq, PlOut *out)
+{
+    uint64_t qa, qb;
+    __asm__ volatile(
+        "pcpyld %[qa], %[ahi], %[alo]\n"
+        "pcpyld %[qb], %[bhi], %[blo]\n"
+        "qmtc2 %[qa], $vf8\n"
+        "qmtc2 %[qb], $vf9\n"
+        "lqc2 $vf19, 0(%[uv])\n"
+        "vitof0.xyzw $vf8, $vf8\n"
+        "vitof0.xyzw $vf9, $vf9\n"
+        "vsub.xyz $vf9, $vf9, $vf8\n"
+        "vmulaw.xyz $ACC, $vf8, $vf0\n"
+        "vmaddx.xyz $vf8, $vf9, $vf10\n"
+        "vmulaw.xyzw $ACC, $vf7, $vf0\n"
+        "vmaddax.xyzw $ACC, $vf4, $vf8\n"
+        "vmadday.xyzw $ACC, $vf5, $vf8\n"
+        "vmaddz.xyzw $vf11, $vf6, $vf8\n"
+        "vdiv $Q, $vf0w, $vf11z\n"
+        "vwaitq\n"
+        "vmulq.xyzw $vf12, $vf11, $Q\n"
+        "vmulq.xyzw $vf18, $vf19, $Q\n"
+        "vmulaw.xyzw $ACC, $vf1, $vf0\n"
+        "vmaddaq.xyzw $ACC, $vf3, $Q\n"
+        "vmadd.xyzw $vf14, $vf12, $vf2\n"
+        "vftoi4.xy $vf17, $vf14\n"
+        "vftoi0.z $vf17, $vf14\n"
+        "vaddz.w $vf17, $vf20, $vf11\n"
+        "sqc2 $vf14, 0(%[out])\n"
+        "sqc2 $vf17, 16(%[out])\n"
+        "sqc2 $vf18, 32(%[out])\n"
+        : [qa] "=&r"(qa), [qb] "=&r"(qb)
+        : [alo] "r"(alo), [ahi] "r"(ahi), [blo] "r"(blo), [bhi] "r"(bhi), [uv] "r"(uvq), [out] "r"(out)
+        : "memory");
+}
+
+static void body_vu0(GSGLOBAL *gs, const SceneView *v, const PlModel *m, unsigned nv, const uint32_t *a, const uint32_t *b, float t,
+                     const float mx[3], const float my[3], const float mz[3], const float tr[3])
+{
+    float *k = g_kc;
+    k[0] = SCREEN_W * 0.5f; k[1] = SCREEN_H * 0.5f; k[2] = v->z_a; k[3] = 0.0f;            /* screen centre and depth offset */
+    k[4] = v->fx; k[5] = -v->fy; k[6] = 0.0f; k[7] = 0.0f;                                  /* focal lengths (y is down on the screen) */
+    k[8] = 0.0f; k[9] = 0.0f; k[10] = v->z_b; k[11] = 0.0f;                                 /* depth scale, times 1/z */
+    for (int r = 0; r < 3; r++) {
+        k[12 + r] = mx[r] * (1.0f / 16.0f);                                                 /* the x step of 1/16 */
+        k[16 + r] = my[r] * (1.0f / 16.0f);
+        k[20 + r] = mz[r] * (1.0f / 8.0f);                                                  /* the z step of 1/8 */
+        k[24 + r] = tr[r] - 64.0f * mx[r] - 64.0f * my[r] - 16.0f * mz[r];                  /* offsets of the packed range */
+    }
+    k[15] = 0.0f; k[19] = 0.0f; k[23] = 0.0f; k[27] = 0.0f;
+    k[28] = t; k[29] = 0.0f; k[30] = 0.0f; k[31] = 0.0f;                                    /* blend factor in x */
+    k[32] = 0.0f; k[33] = 0.0f; k[34] = 0.0f; k[35] = 0.0f;
+    vu0_load_consts(k);
+
+    uint32_t near_bits;
+    memcpy(&near_bits, &v->near_z, sizeof near_bits);   /* positive floats order like their bits, negative ones come out below */
+    const int w16 = SCREEN_W * 16, h16 = SCREEN_H * 16, wild16 = 1700 * 16;
+    const int blend = t > 0.0f;
+    for (unsigned i = 0; i < nv; i++) {
+        const uint32_t va = a[i], vb = blend ? b[i] : va;
+        const uint64_t alo = (va & 2047u) | ((uint64_t)((va >> 11) & 2047u) << 32), ahi = va >> 22;
+        const uint64_t blo = (vb & 2047u) | ((uint64_t)((vb >> 11) & 2047u) << 32), bhi = vb >> 22;
+        vu0_vertex(alo, ahi, blo, bhi, &m->uvq[4u * i], &g_out);
+        PlScreen *o = &g_scr[i];
+        if (g_out.i[7] < (int32_t)near_bits) { o->out = OUT_NEAR; continue; }   /* depth, as bits */
+        const int xi = g_out.i[4], yi = g_out.i[5];   /* x and y times 16, cut toward zero */
+        uint32_t out = 0;
+        if (xi < 0) out |= OUT_LEFT;
+        if (xi > w16) out |= OUT_RIGHT;
+        if (yi < 0) out |= OUT_ABOVE;
+        if (yi > h16) out |= OUT_BELOW;
+        if (xi > wild16 || xi < -wild16 || yi > wild16 || yi < -wild16) out |= OUT_WILD;   /* the GS coordinates would wrap */
+        o->sx = g_out.f[0]; o->sy = g_out.f[1]; o->out = out;
+        if (out & OUT_WILD) continue;
+        int ix = xi + gs->OffsetX, iy = yi + gs->OffsetY;
+        if (ix < 0) ix = 0;
+        if (ix >= 4096 * 16) ix = 4096 * 16 - 1;
+        if (iy < 0) iy = 0;
+        if (iy >= 4096 * 16) iy = 4096 * 16 - 1;
+        int iz = g_out.i[6];
+        if (iz < v->z_min) iz = v->z_min;
+        const uint32_t l = m->vert[i].light;
+        uint64_t *g = (uint64_t *)&o->g;
+        g[0] = (uint64_t)(l * 0x010101u | 0x80000000u) | ((uint64_t)g_out.i[10] << 32);   /* colour, and q */
+        g[2] = g_out.q[4];                                                                  /* s and t */
+        g[4] = (uint64_t)(uint32_t)ix | ((uint64_t)(uint32_t)iy << 16) | ((uint64_t)(uint32_t)iz << 32);
+    }
+}
+
+#define PL_SELFTEST 0   /* 1: build the numeric check of the VU0 path against the scalar one (51 KB of static memory; prints to the log) */
+#if PL_SELFTEST
+/* Checks the VU0 path against the scalar one on a real body and prints the worst differences (about once a second of bodies). */
+#define PL_TEST_N 800u
+static PlScreen g_ref[PL_TEST_N];
+static void body_selftest(GSGLOBAL *gs, const SceneView *v, const PlModel *m, const uint32_t *a, const uint32_t *b, float t,
+                          const float mx[3], const float my[3], const float mz[3], const float tr[3])
+{
+    const unsigned nv = m->nv < PL_TEST_N ? m->nv : PL_TEST_N;   /* the first vertices are enough for a numeric check (memory is tight) */
+    memcpy(g_ref, g_scr, sizeof(PlScreen) * nv);   /* the VU0 result */
+    const uint32_t c0 = ee_cycles();
+    body_scalar(gs, v, m, nv, a, b, t, mx, my, mz, tr);
+    const uint32_t c_scalar = ee_cycles() - c0;
+    const uint32_t c1 = ee_cycles();
+    body_vu0(gs, v, m, nv, a, b, t, mx, my, mz, tr);   /* again, for its time (the scalar result is the one compared and drawn) */
+    const uint32_t c_vu0 = ee_cycles() - c1;
+    memcpy(g_ref, g_scr, sizeof(PlScreen) * nv);
+    body_scalar(gs, v, m, nv, a, b, t, mx, my, mz, tr);
+    unsigned flag_diff = 0, near_wild_diff = 0, both = 0, tag_bad = 0;
+    float max_sx = 0.0f, max_sy = 0.0f, max_s = 0.0f, max_t = 0.0f;
+    int max_x = 0, max_y = 0, max_z = 0, max_col = 0;
+    for (unsigned i = 0; i < nv; i++) {
+        const PlScreen *r = &g_ref[i], *c = &g_scr[i];   /* r: VU0, c: scalar */
+        if (r->out != c->out) {
+            flag_diff++;
+            if (((r->out ^ c->out) & (OUT_NEAR | OUT_WILD))) near_wild_diff++;
+        }
+        if ((r->out | c->out) & (OUT_NEAR | OUT_WILD)) continue;
+        both++;
+        float d = fabsf(r->sx - c->sx); if (d > max_sx) max_sx = d;
+        d = fabsf(r->sy - c->sy); if (d > max_sy) max_sy = d;
+        d = fabsf(r->g.stq.st.s - c->g.stq.st.s); if (d > max_s) max_s = d;
+        d = fabsf(r->g.stq.st.t - c->g.stq.st.t); if (d > max_t) max_t = d;
+        int e = abs((int)r->g.xyz2.xyz.x - (int)c->g.xyz2.xyz.x); if (e > max_x) max_x = e;
+        e = abs((int)r->g.xyz2.xyz.y - (int)c->g.xyz2.xyz.y); if (e > max_y) max_y = e;
+        e = abs((int)r->g.xyz2.xyz.z - (int)c->g.xyz2.xyz.z); if (e > max_z) max_z = e;
+        e = abs((int)r->g.rgbaq.color.components.rgba - (int)c->g.rgbaq.color.components.rgba); if (e > max_col) max_col = e;
+        if (r->g.rgbaq.tag != c->g.rgbaq.tag || r->g.stq.tag != c->g.stq.tag || r->g.xyz2.tag != c->g.xyz2.tag) tag_bad++;
+    }
+    printf("players: VU0 vs scalar, %u vertices (%u drawn by both): flags differ %u (near/wild %u), sx %.4f sy %.4f px, xyz2 x %d y %d (1/16 px) z %d, s %.5f t %.5f, colour %d, tags %u; cycles a vertex: scalar %u, VU0 %u, blend %.2f" "\n", nv, both, flag_diff, near_wild_diff,
+           (double)max_sx, (double)max_sy, max_x, max_y, max_z, (double)max_s, (double)max_t, max_col, tag_bad, (unsigned)(c_scalar / nv), (unsigned)(c_vu0 / nv), (double)t);
+}
+
+#endif
+
+/* One body; returns the triangles sent. */
+static unsigned draw_one(GSGLOBAL *gs, const SceneView *v, const PlayerPose *p, PlModel *m)
+{
+    unsigned f0, f1;
+    float t;
+    frames_for(p, &f0, &f1, &t);
+    const uint32_t *a = m->frames + f0 * m->nv, *b = m->frames + f1 * m->nv;
+
+    /* model (x forward, y left, z up, inches) -> view (right, up, forward, metres): a 3x3 and a translation */
+    const float cy = cosf(p->yaw * 0.017453292f) * PL_UNIT, sy = sinf(p->yaw * 0.017453292f) * PL_UNIT;
+    const float axis_x[3] = { cy, 0.0f, sy }, axis_y[3] = { -sy, 0.0f, cy }, axis_z[3] = { 0.0f, PL_UNIT, 0.0f };   /* scene axes: (x, z-up, y) */
+    const float org[3] = { p->origin[0] * PL_UNIT - v->pos[0], p->origin[2] * PL_UNIT - v->pos[1], p->origin[1] * PL_UNIT - v->pos[2] };
+    const float *basis[3] = { v->right, v->up, v->fwd };
+    float mx[3], my[3], mz[3], tr[3];
+    for (int r = 0; r < 3; r++) {
+        const float *e = basis[r];
+        mx[r] = axis_x[0] * e[0] + axis_x[1] * e[1] + axis_x[2] * e[2];
+        my[r] = axis_y[0] * e[0] + axis_y[1] * e[1] + axis_y[2] * e[2];
+        mz[r] = axis_z[0] * e[0] + axis_z[1] * e[1] + axis_z[2] * e[2];
+        tr[r] = org[0] * e[0] + org[1] * e[1] + org[2] * e[2];
+    }
+
+    const uint32_t pc0 = ee_cycles();
+    if (g_pl_vu0 && m->uvq) {
+        body_vu0(gs, v, m, m->nv, a, b, t, mx, my, mz, tr);
+#if PL_SELFTEST
+        static unsigned tested;
+        if (++tested % 600u == 1u) body_selftest(gs, v, m, a, b, t, mx, my, mz, tr);
+#endif
+    } else body_scalar(gs, v, m, m->nv, a, b, t, mx, my, mz, tr);
+    const uint32_t pc1 = ee_cycles();
+    perf_add(PERF_PL_V, pc1 - pc0);
+    perf_add(PERF_PL_NV, m->nv);
     unsigned sent = 0;
     for (unsigned mi = 0; mi < m->nm; mi++) {
         GSTEXTURE *tex = &m->tex[mi];
@@ -249,6 +451,8 @@ static unsigned draw_one(GSGLOBAL *gs, const SceneView *v, const PlayerPose *p, 
         }
         if (n) { gsKit_prim_list_triangle_goraud_texture_stq_3d(gs, tex, (int)n, g_list); sent += n / 3u; }
     }
+    perf_add(PERF_PL_T, ee_cycles() - pc1);
+    perf_add(PERF_PL_NT, m->nt);
     if (p->firing) {   /* the muzzle point is stored per frame, after the vertices */
         float x, y, z;
         unpack(m->frames[PL_FRAMES * m->nv + f0], &x, &y, &z);
@@ -311,8 +515,9 @@ unsigned players_draw(GSGLOBAL *gs, const Camera *c, const PlayerPose *p, unsign
     gsKit_set_clamp(gs, GS_CMODE_REPEAT);
     for (unsigned k = 0; k < m; k++) {
         const unsigned i = order[k];
-        const int far = depth[k] * 400.0f / v.fx > PL_FAR;
-        PlModel *model = &g_model[(far ? 2 : 0) + (p[i].axis ? 1 : 0)];
+        const float metres = depth[k] * 400.0f / v.fx;
+        const unsigned tier = metres > PL_FAR ? 2u : (g_pl_mid && g_nmodels > 4u && metres > PL_MID) ? 4u : 0u;
+        PlModel *model = &g_model[tier + (p[i].axis ? 1u : 0u)];
         if (sent + model->nt / 2u > PL_TRI_BUDGET) break;   /* about half of a body faces the camera */
         sent += draw_one(gs, &v, &p[i], model);
         drawn[i] = 1;

@@ -53,5 +53,8 @@ void vu1_set_idle_work(int (*fn)(void));
 const char *vu1_fault(void);
 /* Stage 1: uploads the self-test microprogram and has VU1 kick one hand-built triangle to the GS. Returns 1 on success. */
 int vu1_selftest(GSGLOBAL *gs);
+/* Wait time since the last call, in EE cycles, by stage (they partition it, they do not overlap): out[0] VIF1 DMA still reading the
+ * chain, out[1] DMA done but VIF1/VU1 busy, out[2] only the GIF path busy (GS draining), out[3] number of waits that had to poll. */
+void vu1_diag_take(uint32_t out[4]);
 
 #endif

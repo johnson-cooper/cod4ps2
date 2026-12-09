@@ -47,12 +47,17 @@ void scene_tick(Camera *c, const PadState *pad, float dt);
 void scene_draw(GSGLOBAL *gs, const Camera *c, SceneStats *stats);
 /* The EE time the last frame's work took, without the wait for the screen: sets how much of a heavy view is drawn. */
 void scene_frame_time(float work_ms);
+void scene_set_pressure(int held);   /* test: 0 or 1 holds the prop and layer limits at normal or tight, -1 follows the frame time */
+int scene_pressure_held(void);
+float scene_pressure(void);
 /* The speed-ups, each switchable so that their timings can be compared. */
 void scene_set_fixes(int setup, int overlap, int clip, int vu1, int lists, int sort);
 /* Texture filtering of the mip-mapped world: bilinear if on, else trilinear. */
 void scene_set_bilinear(int on);
 /* Triangle strips on VU1, from the next level load on. */
 void scene_set_strips(int on);
+void scene_set_pipe(int on);
+void scene_set_clip_vu0(int on);   /* the clip path's camera transform on VU0 (cod4ps2/clip.txt starting with 1) */
 /* Feet positions (CoD4 units) of the players in view, before scene_draw: what stands in front of them is not dropped. */
 void scene_watch_players(const float (*feet)[3], const uint8_t *lying, unsigned n);
 unsigned scene_solid_limit(void);   /* the number of solid batches a view may draw just now */

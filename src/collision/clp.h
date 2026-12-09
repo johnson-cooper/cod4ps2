@@ -87,6 +87,8 @@ typedef struct {
     uint32_t material;                       /* index into materials, 0xFFFFFFFF when none */
     uint8_t all_solid, start_solid, walkable;
 } ClpTrace;
+/* Work done by the line traces since the program started (tree nodes, brush-list nodes, brushes, terrain trees): read by the timing panel. */
+extern uint32_t clp_stat[4];
 void clp_trace_init(ClpTrace *t);
 void clp_box_trace(const Clp *c, ClpTrace *trace, const float start[3], const float end[3], const float mins[3], const float maxs[3], int32_t mask);
 

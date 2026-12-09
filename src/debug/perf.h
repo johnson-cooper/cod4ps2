@@ -20,6 +20,11 @@ enum {
     PERF_GS_SEND,     /* sending the last packets */
     PERF_VSYNC,       /* waiting for the screen */
     PERF_FRAME,
+    PERF_CLIP_X, PERF_CLIP_T,   /* the two parts of PERF_CLIP: camera transform of the straddling batches, and their triangles */
+    PERF_XV, PERF_XVIOL, PERF_XTRI,   /* counts too: vertices transformed for the clip path, those the VU1 would reject, triangles clipped */
+    PERF_NTRACE, PERF_NSEEK,
+    PERF_PL_V, PERF_PL_T, PERF_PL_NV, PERF_PL_NT,   /* player bodies: vertex transform and triangle loop plus send (cycles), vertices transformed, triangles tested (counts) */
+    PERF_CN0, PERF_CN1, PERF_CN2, PERF_CN3,   /* counts: tree nodes, brush-list nodes, brushes and terrain trees visited by the hidden-player traces */    /* not times: line traces and players tested, in "cycles" so that the per-frame average is the count / EE_HZ * 1000 */
     PERF_N
 };
 
@@ -27,6 +32,7 @@ void perf_add(int slot, uint32_t cycles);
 uint32_t perf_pending(int slot);   /* what the current frame has collected so far */
 void perf_frame_end(void);         /* closes a frame */
 /* `no_pixels`: the title says the scene was drawn into a one-pixel window. */
+void perf_set_options(int body_vu0, int clip_vu0, int cluster_cull, int trace_stagger, int mid_body, int tight);   /* shown on the first line of the timing overlay */
 void perf_draw(GSGLOBAL *gs, int no_pixels, unsigned batches, unsigned tris, unsigned limit, unsigned left);
 
 #endif

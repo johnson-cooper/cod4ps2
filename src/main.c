@@ -30,6 +30,7 @@
 #include "renderer/players.h"
 #include "sim/predict.h"
 #include "renderer/viewmodel.h"
+#include "renderer/vu1_world.h"
 #include "platform/audio.h"
 #include "ui/art.h"
 #include "ui/hud.h"
@@ -135,10 +136,15 @@ static void load_world(OverlayStats *os, Clp *clp, int *clp_ok)
            (unsigned)clp->n_lb_nodes, (unsigned)clp->n_spawns);
 
     const size_t gold_mark = arena_mark(map);   /* the golden points are only needed for the check: the memory is handed back afterwards */
+#ifdef COD4PS2_DEV   /* the golden check is a development test: cod4ps2/selftest.txt */
     if (fs_read_file("cod4ps2/selftest.txt", map, &gold) < 0) {
         snprintf(os->golden_line, sizeof os->golden_line, "GOLDEN CHECK OFF");
         return;
     }
+#else
+    snprintf(os->golden_line, sizeof os->golden_line, "GOLDEN CHECK OFF");
+    return;
+#endif
     arena_reset_to(map, gold_mark);
     long gsz = read_map_file("points", map, &gold);
     if (gsz < 0) {
@@ -176,7 +182,8 @@ static int player_sample_blocked(const Clp *clp, const float eye[3], const Playe
     static const float zero[3] = { 0.0f, 0.0f, 0.0f };
     const float top = p->stance == PLAYER_STAND ? 66.0f : p->stance == PLAYER_CROUCH ? 48.0f : 18.0f;
     const int lying = p->stance == PLAYER_PRONE || p->stance == PLAYER_DEAD;
-    const float yc = cosf(p->yaw * 0.017453292f), ys = sinf(p->yaw * 0.017453292f);
+    float yc = 0.0f, ys = 0.0f;   /* only a lying body uses its facing: sinf and cosf are soft-float double maths on the EE */
+    if (lying) { yc = cosf(p->yaw * 0.017453292f); ys = sinf(p->yaw * 0.017453292f); }
     float dx = p->origin[0] - eye[0], dy = p->origin[1] - eye[1];
     const float len = sqrtf(dx * dx + dy * dy);
     if (len < 64.0f) return 0;
@@ -200,20 +207,29 @@ static struct {
     unsigned n, at;
     int sample;
     uint8_t hidden[SESSION_ENTS];
+    uint8_t skip[SESSION_ENTS];   /* hidden last frame and not due for a new look: stays hidden without a trace */
 } g_seek;
+static int g_trace_stagger;   /* from the options menu: players hidden behind walls are looked for every other frame */
+static int g_tg_body, g_tg_clip;   /* the two VU0 options as they are now (timing overlay: SELECT+LEFT body, SELECT+RIGHT clip) */
 
 static int seek_step(void)
 {
     if (g_seek.at >= g_seek.n) return 0;
+    if (g_seek.sample == 0 && g_seek.skip[g_seek.at]) { g_seek.hidden[g_seek.at++] = 1; return 1; }
     const uint32_t t0 = ee_cycles();
+    const uint32_t s0 = clp_stat[0], s1 = clp_stat[1], s2 = clp_stat[2], s3 = clp_stat[3];
+    perf_add(PERF_NTRACE, 1u);
     if (!player_sample_blocked(g_seek.clp, g_seek.eye, &g_seek.pose[g_seek.at], g_seek.sample)) {
+        perf_add(PERF_NSEEK, 1u);
         g_seek.hidden[g_seek.at++] = 0;
         g_seek.sample = 0;
     } else if (++g_seek.sample == 5) {
+        perf_add(PERF_NSEEK, 1u);
         g_seek.hidden[g_seek.at++] = 1;
         g_seek.sample = 0;
     }
     perf_add(PERF_TRACE, ee_cycles() - t0);
+    perf_add(PERF_CN0, clp_stat[0] - s0); perf_add(PERF_CN1, clp_stat[1] - s1); perf_add(PERF_CN2, clp_stat[2] - s2); perf_add(PERF_CN3, clp_stat[3] - s3);
     return 1;
 }
 
@@ -682,10 +698,13 @@ int main(int argc, char **argv)
         }
         arena_reset_to(perm, mark);
         data = NULL;
+#ifdef COD4PS2_DEV
         if (fs_read_file("cod4ps2/autojoin.txt", perm, &data) >= 0 && local_server[0]) {
             if (net_set_server(local_server)) printf("net: joining server.txt (autojoin)\n");
             master_parse_addresses(local_server, strlen(local_server), &join_to, 1);
-        } else menu_open_main();
+        } else
+#endif
+            menu_open_main();
         arena_reset_to(perm, mark);
     }
     net_start();
@@ -738,6 +757,7 @@ int main(int argc, char **argv)
     Clp clp;
     int clp_ok = 0;
     snprintf(os.render_line, sizeof os.render_line, "RENDER NOT LOADED");
+#ifdef COD4PS2_DEV   /* development harness: not in a release build */
     {   /* cod4ps2/map.txt: the level to load (a name such as mp_crash) */
         Arena *perm = mem_arena(ARENA_PERM);
         size_t mark = arena_mark(perm);
@@ -749,6 +769,10 @@ int main(int argc, char **argv)
         }
         arena_reset_to(perm, mark);
     }
+#endif
+    players_set_vu0(1);   /* the body vertices on VU0 */
+    g_tg_body = 1;
+    g_tg_clip = 0;        /* the VU0 clip transform stays off: it is not bit for bit the FPU's and was never timed on a console */
     load_world(&os, &clp, &clp_ok);
     scene_set_strips(g_profile.fix_strips);
     os.world_mode = clp_ok ? load_render(gs, &os, &clp) : 0;
@@ -855,6 +879,18 @@ int main(int argc, char **argv)
                 pad.lx = pad.ly = pad.rx = pad.ry = 0.0f;
             }
         }
+        if (show_overlay >= 2 && (pad.down & PB_SELECT) && (pad.pressed & PB_UP)) {   /* SELECT+UP: cluster culling on/off */
+            vu1w_set_cluster_cull(!vu1w_cluster_cull());
+            pad.pressed = (uint16_t)(pad.pressed & ~PB_UP);
+            printf("test: cluster culling %d\n", vu1w_cluster_cull());
+        }
+        if (show_overlay >= 2 && (pad.down & PB_SELECT) && (pad.pressed & (PB_LEFT | PB_RIGHT))) {   /* test toggles, only while a timing overlay is up */
+            if (pad.pressed & PB_LEFT) { g_tg_body ^= 1; players_set_vu0(g_tg_body); }
+            if (pad.pressed & PB_RIGHT) { g_tg_clip ^= 1; scene_set_clip_vu0(g_tg_clip); }
+            pad.pressed = (uint16_t)(pad.pressed & ~(PB_LEFT | PB_RIGHT));
+            printf("test: body VU0 %d, clip VU0 %d%s", g_tg_body, g_tg_clip, "\n");
+        }
+        perf_set_options(g_tg_body, g_tg_clip, vu1w_cluster_cull(), g_trace_stagger, !g_profile.players_detailed, scene_pressure() > 0.5f);
         {   /* the player's control settings: from here on the pad says what the game is to do */
             static ControlState controls;
             controls_apply(&controls, &g_profile, &pad, conn_started && !menu_active() && sess.health > 0,
@@ -1194,6 +1230,9 @@ int main(int argc, char **argv)
         aim_update(&sess, &pad, net_drive, dt, net_ms);
         gfx_set_narrow_clear(g_profile.fix_setup);
         scene_set_bilinear(g_profile.bilinear);
+        players_set_mid(!g_profile.players_detailed);
+        scene_set_pressure(g_profile.auto_detail ? -1 : 0);
+        g_trace_stagger = g_profile.half_checks;
         scene_set_fixes(g_profile.fix_setup, g_profile.fix_overlap, g_profile.fix_clip, g_profile.fix_vu1, g_profile.fix_lists, g_profile.fix_sort);
         scene_set_fov(g_aim_fov);   /* aiming down sights narrows the view */
         static PlayerPose pose[SESSION_ENTS];
@@ -1275,6 +1314,10 @@ int main(int argc, char **argv)
                 g_seek.pose = pose;
                 g_seek.eye[0] = cam.x / 0.0254f; g_seek.eye[1] = cam.z / 0.0254f; g_seek.eye[2] = cam.y / 0.0254f;
                 g_seek.n = np;
+                for (unsigned i = 0; i < np; i++) {   /* a player behind walls last frame is looked at again every other frame (one frame late at worst) */
+                    const unsigned k = pose_num[i] & 1023u;
+                    g_seek.skip[i] = (uint8_t)(g_trace_stagger && hid_prev[k] && ((frame_no + k) & 1u));
+                }
             }
         }
         const uint32_t world_t0 = ee_cycles();
@@ -1300,10 +1343,7 @@ int main(int argc, char **argv)
             const uint32_t pt0 = ee_cycles();
             const unsigned ptris = players_draw(gs, &cam, pose, np, drawn);
             perf_add(PERF_PLAYERS, ee_cycles() - pt0);
-            {
-                static unsigned pframes;
-                if (ptris && ++pframes % 300u == 1u) printf("players: %u in sight, %u tris, %.1f ms EE\n", np, ptris, (double)ms_since(pt0));
-            }
+            (void)ptris;
             for (unsigned i = 0; i < np; i++)   /* no model (none converted, or over the budget): the old marker */
                 if (!drawn[i] && pose_alive[i]) { memcpy(feet[nf], pose[i].origin, sizeof feet[nf]); nf++; }
             if (nf) scene_draw_markers(gs, &cam, (const float (*)[3])feet, nf, 16.0f, 70.0f, 0xd83020u);
@@ -1431,9 +1471,9 @@ int main(int argc, char **argv)
                 {
                     static unsigned frames;
                     const uint32_t t0 = ee_cycles();
-                    const unsigned tris = viewmodel_draw(gs, g_aim_fov, g_aim, kick, lower, reload, sprint, swing);
+                    (void)viewmodel_draw(gs, g_aim_fov, g_aim, kick, lower, reload, sprint, swing);
+                    frames++;
                     perf_add(PERF_GUN, ee_cycles() - t0);
-                    if (++frames % 300u == 0u) printf("viewmodel: %u tris, %.1f ms EE\n", tris, (double)ms_since(t0));
                     if (kick > 0.7f)   /* the first two frames after a shot */
                         viewmodel_flash(gs, g_aim_fov, g_aim, kick, frames);
                     if (swing >= 0.0f) fx_slash(gs, swing);
@@ -1766,16 +1806,6 @@ int main(int argc, char **argv)
             os.ms_scene = (float)(cyc1 - cyc0) * k; os.ms_cull = (float)ss.w_cyc_cull * k; os.ms_xform = (float)ss.w_cyc_xform * k;
             os.ms_vu = (float)ss.w_cyc_vu * k; os.w_vu_batches = ss.w_vu_batches; os.w_vu_tris = ss.w_vu_tris; os.w_vu_chunks = ss.w_vu_chunks;
             os.ms_tri = (float)ss.w_cyc_tri * k; os.ms_list = (float)ss.w_cyc_list * k; os.ms_flip = (float)(ee_cycles() - cyc2) * k;
-        }
-
-        {   /* mean scene-phase times over 300 frames, to compare renderer changes from the log */
-            static float sum_scene, sum_cull, sum_vu;
-            sum_scene += os.ms_scene; sum_cull += os.ms_cull; sum_vu += os.ms_vu;
-            if ((os.frame % 300) == 0) {
-                printf("scene: mean %.1f ms (cull %.1f, vu %.1f), %u VU1 triangles\n", (double)(sum_scene / 300.0f), (double)(sum_cull / 300.0f),
-                       (double)(sum_vu / 300.0f), (unsigned)os.w_vu_tris);
-                sum_scene = sum_cull = sum_vu = 0.0f;
-            }
         }
 
         if ((os.frame % 300) == 0)

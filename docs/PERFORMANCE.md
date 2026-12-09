@@ -97,3 +97,18 @@ Bilinear became the default on 2026-12-08: the maintainer, comparing the two on 
 To save time the world draw leaves out distant surfaces, small props and far cut-outs (fences, foliage). A player behind one showed through it. Now anything whose box (props: sphere) touches a line of sight to a player, from the camera to just short of the back of the body, is drawn even when it would have been dropped, at once and outside the budgets, so the depth test hides exactly the covered body parts. The line is as thick as the pose: 0.5 m across and 1 m up standing or crouching, 1.3 m by 0.5 m prone. Players found hidden behind solid walls the frame before are skipped (one frame of lag when one steps out). Dead players, blended layers (glass, decals) and anything past the 150 m draw distance are not covered.
 
 Checked in PCSX2 in one view of mp_crossfire with 9 stand-in players and the draw limits made tight: 418 player pixels, the same as with nothing dropped; 26 pixels showed through without the change. The surfaces brought back covered 1,819 pixels. Not checked: prone players, several views, heavy maps, frame time. Worst case by count: the forced ones are a subset of the dropped ones (about 3,300 of 68,000 triangles in the maintainer's Ambush photo, roughly 2 ms); typically far fewer. Not timed on a console.
+
+## 2026-12-09: EE chain building (hardware optimization initiative, PCSX2 only)
+
+Evidence that chain building was worth attacking: the maintainer's console NO PIXELS photo (see OPTIMIZATION_REPORT.md) had 5.8 ms of chain building in a world pass of 30.5 ms, with only 8.5 ms spent waiting for VU1, so with few pixels drawn the frame was EE-bound and just missed the 33.3 ms deadline (padded to 50 ms by the vertical sync wait).
+
+Per-batch EE cycles in `vu1w_add_batch`, measured with COP0 Count in PCSX2 on a temporary counter (removed): about 1,290 cycles a batch before, split (after the first of the changes) into 433 for checks and state comparison, 419 for the batch's own constants, 109 for GS state and run constants, 325 for tags. Changes, all producing the same chain contents:
+
+- the GS state packet (7 qwords) and the five run constants (905..909) are written and sent only when they differ from the previous batch's in the same chain; every batch still sends its own five (900..904). in one 300-frame Crossfire window 436,001 batches were added and the two "same as the previous batch" tests (GS state, run constants) held 605,748 times out of a possible 872,002;
+- state and key comparisons are 64-bit word compares instead of `memcmp` calls and a zeroed struct;
+- DMA tags are written with one local pointer and two doubleword stores each, with no stack temporaries;
+- the chunk count uses compile-time divisors (the only integer divide in the function).
+
+Result (PCSX2, mp_crossfire tour windows, same batch counts within 3%): chain time per batch 5.2 us before, 3.5 us after (world pass 17.8 -> 15.6 ms in the busiest window; chain 7.5 -> 5.1 ms for about 1,450 batches). `compare_shots.py` on three fixed poses of mp_crossfire and three of mp_strike: 0 differing pixels. No console number exists for this change.
+
+A variant that wrote each qword with one `sq` (PCSX2 showed `VU1 STOP` on the first chain) was dropped; GCC would not emit `sq` for 128-bit copies by itself, and it is not known whether the stop is a PCSX2 limitation or a real bug, so the two-doubleword form stays.

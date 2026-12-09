@@ -35,6 +35,8 @@ int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r);
 void vu1w_begin(void);
 /* 1 if every triangle of the batch is certain to project inside the guard band (all bounding-box corners in front of the near plane). */
 int vu1w_batch_safe(const Vu1View *v, const RmsBatch *b);
+const uint16_t *vu1w_ee_tris(unsigned *n);   /* after vu1w_add_batch: the triangles of this batch the EE must clip; NULL: the whole batch */
+int vu1w_last_batch_safe(const Vu1View *v, const RmsBatch *b);   /* after vu1w_add_batch: nothing of it for the EE to clip */
 /* Appends a batch to the chain. Returns 0 when the chain is full. */
 int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t batch_index, const Vu1Mat *m);
 /* Sends the chain after waiting for the previous one; the caller decides when to wait for this one (vu1_wait). Returns triangles
@@ -45,12 +47,19 @@ unsigned vu1w_submit(void);
 void vu1w_set_skip_same(int on);
 /* Which microprogram the next chains upload: the first one, or the paired one. */
 void vu1w_set_fast(int on);
+void vu1w_set_pipe(int on);   /* with strips: the throughput-scheduled microprogram */
 /* Triangle strips instead of triangle lists, from the next vu1w_init on. */
 void vu1w_set_strips(int on);
 /* Write the chain past the data cache. */
 void vu1w_set_uncached(int on);
 /* The colours built by vu1w_init for a batch: 4 bytes per vertex, 3 vertices per triangle, in index order. NULL with strips. */
 const uint8_t *vu1w_colors(uint32_t batch_index);
+
+/* Cluster culling (on by default; lossless: only clusters facing away from the eye or off the screen are left out). */
+void vu1w_set_cluster_cull(int on);
+int vu1w_cluster_cull(void);
+unsigned vu1w_stat_clusters_culled(void);
+unsigned vu1w_stat_clusters_seen(void);
 
 void vu1w_stats_reset(void);
 unsigned vu1w_stat_tris(void);       /* triangles submitted to VU1 in the last submit */

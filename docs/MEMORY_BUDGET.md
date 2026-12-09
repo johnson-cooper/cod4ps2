@@ -159,3 +159,11 @@ View model file buffer 560 to 568 KiB (largest weapon 577,280 B). With the fade 
 Speed fixes (2026-12-08): no new arena memory. The chains of one frame's passes are now written one behind another into the same DMA tag array and constant blocks, so that one can be built while the previous one is drawn; they start over from the beginning, after waiting, when little room is left. The second microprogram adds about 1 KiB to the program image.
 
 Triangle strips (2026-12-08, on by default): the VU1 vertex streams are about 40 % smaller (Crossfire 8443 KiB to 5124 KiB in the map arena, PCSX2).
+
+Cluster culling data (PCSX2, 2026-12-09): 157 KiB on Backlot, 207 KiB on Strike (11,798 clusters), 186 KiB on Convoy, 16 KiB on Shipment, 18 bytes a cluster plus 2 bytes of counts, in the map arena. The strip scratch at the end of the arena is a little larger while loading and is free again afterwards. If the data does not fit, the clusters are still drawn, just not culled. Map arena after the world: Convoy 17,926 of 21,760 KiB, Strike 17,802.
+
+Cluster triangle lists for the EE clip path (2026-12-09), 2 bytes a triangle of every clustered batch plus 4 bytes a batch: map arena after the world went from 17,926 to 18,265 KiB on Convoy and from 17,802 to 18,156 on Strike (of 21,760). Without room the lists are left out and the EE clips whole batches as before.
+
+## Middle player body (2026-12-09)
+
+The player file gains two bodies (the near ones simplified to about 900 triangles, 906-1,116 vertices), so files grow from 582-717 KB to 779-914 KB. The file buffer is 1,024 KiB (was 768), the ST/Q table for the VU0 path holds 9,200 vertices (was 7,300, 30 KiB more static data). To pay for it the permanent arena is 3,584 KiB (was 3,200) and the map arena 21,376 KiB (was 21,760). Loading checked in PCSX2 only: see OPTIMIZATION_REPORT.

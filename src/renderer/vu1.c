@@ -54,21 +54,40 @@ int vu1_init(void)
     return 1;
 }
 
+/* Where the time spent waiting went. The three stages are sequential and partition the wait: DMA = the chain is still being read
+ * by VIF1; VU1 = the DMA has finished but VIF1 / VU1 are not idle yet; GIF = VU1 is idle and only the GIF path is still moving
+ * its packet to the GS (so the GS is draining it). Idle work done in the wait is not counted. */
+static uint32_t g_diag[3], g_diag_waits;
+
+void vu1_diag_take(uint32_t out[4])
+{
+    out[0] = g_diag[0]; out[1] = g_diag[1]; out[2] = g_diag[2]; out[3] = g_diag_waits;
+    g_diag[0] = g_diag[1] = g_diag[2] = g_diag_waits = 0;
+}
+
 /* Waits for the VIF1 DMA channel, the VIF FIFO, VU1 and the GIF to go idle. Returns 0 on timeout. */
 static int wait_idle(void)
 {
     const uint32_t t0 = ee_cycles();
+    uint32_t last = t0, other = 0;
+    int stage = -1;   /* the stage the previous look found, so that the time since then is credited to it */
+    g_diag_waits++;
     do {
         int dma_busy = (REG32(D1_CHCR) & 0x100u) != 0;                 /* STR */
         int fifo = ((REG32(VIF1_STAT) >> 24) & 0x1Fu) != 0;            /* FQC */
         int vu_busy = (vpu_stat() & 0x100u) != 0;                      /* VBS1 */
         int vif_busy = (REG32(VIF1_STAT) & 0x3u) != 0;                 /* VPS: not idle */
         int gif_busy = ((REG32(GIF_STAT_ADDR) >> 10) & 0x3u) != 0;          /* APATH */
+        const uint32_t now = ee_cycles();
+        if (stage >= 0) g_diag[stage] += now - last - other;
+        last = now;
+        other = 0;
         if (!dma_busy && !fifo && !vu_busy && !vif_busy && !gif_busy)
             return 1;
+        stage = dma_busy ? 0 : (fifo || vu_busy || vif_busy) ? 1 : 2;
         if (g_idle) {   /* one small piece of other work, then look again */
             const uint32_t w0 = ee_cycles();
-            if (g_idle()) perf_add(PERF_IN_WAIT, ee_cycles() - w0);
+            if (g_idle()) { const uint32_t d = ee_cycles() - w0; perf_add(PERF_IN_WAIT, d); other = d; }
         }
     } while (ee_cycles() - t0 < WAIT_CYCLES);
     snprintf(g_fault, sizeof g_fault, "VU1 STOP V%08lX C%08lX P%lX D%03lX", (unsigned long)REG32(VIF1_STAT), (unsigned long)REG32(VIF1_CODE),

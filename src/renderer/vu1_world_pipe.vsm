@@ -1,0 +1,264 @@
+; CoD4PS2 - VU1 world program for triangle strips, scheduled for throughput (a second program; vu1_world_strip.vsm stays the reference).
+; Same inputs, outputs and constants as vu1_world_strip.vsm, same pixels. What differs is the order of the work: the strip program
+; takes one vertex through a chain of about 60 dependent steps before it starts the next, so most pipeline slots stay empty. This one
+; works on four vertices at a time, and in two passes over the run (a run is at most 72 vertices, always a multiple of four):
+;
+;   pass 1  per vertex: transform, perspective divide, uv * q, the guard band / near test. Writes the st and colour quadwords of the
+;           output (with the distance fade applied), and leaves in the input arrays what pass 2 needs: the screen position
+;           (xyz, as floats) with the winding code still in w, in the position slot; "outside" as 0 or 0xffff in the x word of the
+;           uv slot.
+;   pass 2  per vertex: the cross product of the two edges to the vertices before it, times the winding factor (code - 1.5) * code;
+;           positive = drawn. The CLIP flag does the sign test (clipw against a w of 0: +z means z > 0), so the result does not
+;           depend on the MAC flag timing. A vertex is written with the XYZ2 ADC bit unless its triangle is drawn and none of its
+;           three vertices was outside.
+;
+; Hazards, as in the other programs: Q only after WAITQ; one DIV in flight, and its Q is used before the next one lands; a FCAND is
+; at least 4 pairs after the CLIPW it reads, and either before the next CLIPW (mask for the newest result) or at least 4 pairs after
+; the last one (mask for its place in the history); no flag-reading instruction depends on FMAC flags. VF registers rely on the
+; hardware interlock; integer results are used one pair later or more.
+;
+; Registers, pass 1:  vf12-15 position (then screen xyz), vf16-19 clip space, vf20-23 uv (then st), vf24-27 colour,
+;                     vf28-31 guard vectors and fade factors.   vi03 vertices left, vi04/05/06 position/uv/colour read pointers
+;                     (vi05 also gets the "outside" words), vi07 output pointer, vi12 fade wanted, vi01/13/14/15 "outside" bits.
+; Registers, pass 2:  vf10-13 screen positions, vf14/15 the two before (carried), vf16-23 edges, vf24-27 cross products (w stays 0),
+;                     vf28-31 position as integers (w: the factor, then the ADC word).   vi10/vi02 outside bits of the two before.
+; SPDX-License-Identifier: GPL-3.0-only
+.vu
+.align 4
+.global vu1_world_pipe_start
+vu1_world_pipe_start:
+    nop                          xtop vi02
+    nop                          xitop vi03
+    nop                          lq.xyzw vf01, 900(vi00)
+    nop                          lq.xyzw vf02, 901(vi00)
+    nop                          lq.xyzw vf03, 902(vi00)
+    nop                          lq.xyzw vf04, 903(vi00)
+    nop                          lq.xyzw vf05, 904(vi00)
+    nop                          lq.xyzw vf06, 905(vi00)
+    nop                          lq.xyzw vf07, 906(vi00)
+    nop                          lq.xyzw vf08, 907(vi00)
+    nop                          lq.xyzw vf09, 908(vi00)
+    nop                          ilw.y vi12, 909(vi00)
+    nop                          iaddiu vi04, vi02, 0
+    nop                          iaddiu vi05, vi02, 72
+    nop                          iaddiu vi06, vi02, 144
+    nop                          iaddiu vi07, vi02, 217
+    nop                          iaddiu vi11, vi00, 0x7fff
+    nop                          iaddiu vi11, vi11, 1
+    nop                          nop
+
+; ============================ pass 1 ============================
+p1_loop:
+    nop                          lq.xyzw vf20, 0(vi05)
+    nop                          lq.xyzw vf21, 1(vi05)
+    nop                          lq.xyzw vf22, 2(vi05)
+    nop                          lq.xyzw vf23, 3(vi05)
+    itof0.xy vf20, vf20          lq.xyzw vf12, 0(vi04)
+    itof0.xy vf21, vf21          lq.xyzw vf13, 1(vi04)
+    itof0.xy vf22, vf22          lq.xyzw vf14, 2(vi04)
+    itof0.xy vf23, vf23          lq.xyzw vf15, 3(vi04)
+    mul.xy vf20, vf20, vf05      lq.xyzw vf24, 0(vi06)
+    mul.xy vf21, vf21, vf05      lq.xyzw vf25, 1(vi06)
+    mul.xy vf22, vf22, vf05      lq.xyzw vf26, 2(vi06)
+    mul.xy vf23, vf23, vf05      lq.xyzw vf27, 3(vi06)
+    itof0.xyzw vf12, vf12        isubiu vi03, vi03, 4
+    itof0.xyzw vf13, vf13        nop
+    itof0.xyzw vf14, vf14        nop
+    itof0.xyzw vf15, vf15        nop
+    ; ---- transform: clip = vf16..vf19
+    mulax.xyzw ACC, vf01, vf12x  nop
+    madday.xyzw ACC, vf02, vf12y nop
+    maddaz.xyzw ACC, vf03, vf12z nop
+    maddw.xyzw vf16, vf04, vf00w nop
+    mulax.xyzw ACC, vf01, vf13x  nop
+    madday.xyzw ACC, vf02, vf13y nop
+    maddaz.xyzw ACC, vf03, vf13z nop
+    maddw.xyzw vf17, vf04, vf00w div Q, vf00w, vf16w
+    mulax.xyzw ACC, vf01, vf14x  nop
+    madday.xyzw ACC, vf02, vf14y nop
+    maddaz.xyzw ACC, vf03, vf14z nop
+    maddw.xyzw vf18, vf04, vf00w nop
+    mulax.xyzw ACC, vf01, vf15x  nop
+    madday.xyzw ACC, vf02, vf15y nop
+    maddaz.xyzw ACC, vf03, vf15z nop
+    maddw.xyzw vf19, vf04, vf00w ibeq vi12, vi00, p1_nofade
+    nop                          waitq
+    ; ---- distance fade of the vertex alpha (only when wanted): f = clamp(fade_a - fade_b * cam.z, 0, 1); the first Q stays valid
+    mulw.x vf28, vf09, vf16      nop
+    mulw.x vf29, vf09, vf17      nop
+    mulw.x vf30, vf09, vf18      nop
+    mulw.x vf31, vf09, vf19      nop
+    addy.x vf28, vf28, vf09      nop
+    addy.x vf29, vf29, vf09      nop
+    addy.x vf30, vf30, vf09      nop
+    addy.x vf31, vf31, vf09      nop
+    maxx.x vf28, vf28, vf00      nop
+    maxx.x vf29, vf29, vf00      nop
+    maxx.x vf30, vf30, vf00      nop
+    maxx.x vf31, vf31, vf00      nop
+    miniw.x vf28, vf28, vf00     nop
+    miniw.x vf29, vf29, vf00     nop
+    miniw.x vf30, vf30, vf00     nop
+    miniw.x vf31, vf31, vf00     nop
+    itof0.w vf24, vf24           nop
+    itof0.w vf25, vf25           nop
+    itof0.w vf26, vf26           nop
+    itof0.w vf27, vf27           nop
+    mulx.w vf24, vf24, vf28      nop
+    mulx.w vf25, vf25, vf29      nop
+    mulx.w vf26, vf26, vf30      nop
+    mulx.w vf27, vf27, vf31      nop
+    ftoi0.w vf24, vf24           nop
+    ftoi0.w vf25, vf25           nop
+    ftoi0.w vf26, vf26           nop
+    ftoi0.w vf27, vf27           nop
+p1_nofade:
+    ; ---- perspective divide, one vertex per window of 7 pairs (a DIV takes 7): screen position, st, guard test, stores
+    ; window A
+    mulq.xyz vf12, vf16, Q       div Q, vf00w, vf17w
+    mulq.xy vf20, vf20, Q        sq.xyzw vf24, 1(vi07)
+    addq.z vf20, vf00, Q         sq.xyzw vf25, 4(vi07)
+    mul.xyw vf28, vf16, vf08     sq.xyzw vf26, 7(vi07)
+    subw.z vf28, vf09, vf16      sq.xyzw vf27, 10(vi07)
+    add.xyz vf12, vf12, vf07     nop
+    mul.xyw vf30, vf18, vf08     waitq
+    ; window B
+    mulq.xyz vf13, vf17, Q       div Q, vf00w, vf18w
+    mulq.xy vf21, vf21, Q        sq.xyzw vf20, 0(vi07)
+    addq.z vf21, vf00, Q         sq.xyzw vf12, 0(vi04)
+    mul.xyw vf29, vf17, vf08     nop
+    subw.z vf29, vf09, vf17      nop
+    clipw.xyz vf28, vf28         nop
+    add.xyz vf13, vf13, vf07     waitq
+    ; window C
+    mulq.xyz vf14, vf18, Q       div Q, vf00w, vf19w
+    mulq.xy vf22, vf22, Q        sq.xyzw vf21, 3(vi07)
+    addq.z vf22, vf00, Q         fcand vi01, 0x3f
+    clipw.xyz vf29, vf29         isub vi13, vi00, vi01
+    subw.z vf30, vf09, vf18      isw.x vi13, 0(vi05)
+    add.xyz vf14, vf14, vf07     nop
+    mul.xyw vf31, vf19, vf08     waitq
+    ; window D
+    mulq.xyz vf15, vf19, Q       nop
+    mulq.xy vf23, vf23, Q        fcand vi01, 0x3f
+    addq.z vf23, vf00, Q         isub vi14, vi00, vi01
+    subw.z vf31, vf09, vf19      isw.x vi14, 1(vi05)
+    add.xyz vf15, vf15, vf07     sq.xyzw vf13, 1(vi04)
+    nop                          sq.xyzw vf22, 6(vi07)
+    clipw.xyz vf30, vf30         sq.xyzw vf14, 2(vi04)
+    clipw.xyz vf31, vf31         sq.xyzw vf23, 9(vi07)
+    nop                          sq.xyzw vf15, 3(vi04)
+    nop                          iaddiu vi04, vi04, 4
+    nop                          iaddiu vi06, vi06, 4
+    nop                          nop
+    nop                          fcand vi01, 0xfc0
+    nop                          isub vi15, vi00, vi01
+    nop                          fcand vi01, 0x3f
+    nop                          isub vi13, vi00, vi01
+    nop                          isw.x vi15, 2(vi05)
+    nop                          isw.x vi13, 3(vi05)
+    nop                          iaddiu vi05, vi05, 4
+    nop                          iaddiu vi07, vi07, 12
+    nop                          ibne vi03, vi00, p1_loop
+    nop                          nop
+
+; ============================ pass 2 ============================
+    nop                          xtop vi02
+    nop                          xitop vi03
+    nop                          iaddiu vi04, vi02, 0
+    nop                          iaddiu vi05, vi02, 72
+    nop                          iaddiu vi07, vi02, 217
+    nop                          iaddiu vi10, vi00, 0
+    sub.xyzw vf14, vf00, vf00    iaddiu vi02, vi00, 0
+    sub.xyzw vf15, vf00, vf00    nop
+    sub.xyzw vf24, vf00, vf00    nop
+    sub.xyzw vf25, vf00, vf00    nop
+    sub.xyzw vf26, vf00, vf00    nop
+    sub.xyzw vf27, vf00, vf00    nop
+p2_loop:
+    nop                          lq.xyzw vf10, 0(vi04)
+    nop                          lq.xyzw vf11, 1(vi04)
+    nop                          lq.xyzw vf12, 2(vi04)
+    nop                          lq.xyzw vf13, 3(vi04)
+    sub.xyz vf16, vf10, vf14     ilw.x vi14, 0(vi05)
+    sub.xyz vf17, vf15, vf14     ilw.x vi15, 1(vi05)
+    sub.xyz vf18, vf11, vf15     ilw.x vi12, 2(vi05)
+    sub.xyz vf19, vf10, vf15     ilw.x vi13, 3(vi05)
+    sub.xyz vf20, vf12, vf10     isubiu vi03, vi03, 4
+    sub.xyz vf21, vf11, vf10     move.xyzw vf14, vf12
+    sub.xyz vf22, vf13, vf11     move.xyzw vf15, vf13
+    sub.xyz vf23, vf12, vf11     iaddiu vi04, vi04, 4
+    ; ---- vertices 0 and 1: z of (cur - older) x (prev - older), times the winding factor (code - 1.5) * code
+    opmula.xyz ACC, vf16, vf17   nop
+    opmsub.xyz vf24, vf17, vf16  nop
+    opmula.xyz ACC, vf18, vf19   nop
+    opmsub.xyz vf25, vf19, vf18  nop
+    subz.w vf28, vf10, vf05z     nop
+    subz.w vf29, vf11, vf05z     nop
+    mul.w vf28, vf28, vf10       nop
+    mul.w vf29, vf29, vf11       nop
+    mulw.z vf24, vf24, vf28      nop
+    mulw.z vf25, vf25, vf29      nop
+    clipw.xyz vf24, vf24         nop
+    clipw.xyz vf25, vf25         nop
+    ftoi0.xyz vf28, vf10         nop
+    ftoi0.xyz vf29, vf11         nop
+    ; ---- vertices 2 and 3
+    opmula.xyz ACC, vf20, vf21   nop
+    opmsub.xyz vf26, vf21, vf20  nop
+    opmula.xyz ACC, vf22, vf23   nop
+    opmsub.xyz vf27, vf23, vf22  nop
+    subz.w vf30, vf12, vf05z     fcand vi01, 0x400
+    subz.w vf31, vf13, vf05z     isubiu vi06, vi01, 1
+    mul.w vf30, vf30, vf12       fcand vi01, 0x10
+    mul.w vf31, vf31, vf13       isubiu vi01, vi01, 1
+    mulw.z vf26, vf26, vf30      ior vi06, vi06, vi14
+    mulw.z vf27, vf27, vf31      ior vi01, vi01, vi15
+    nop                          ior vi06, vi06, vi10
+    nop                          ior vi01, vi01, vi14
+    nop                          ior vi06, vi06, vi02
+    nop                          ior vi01, vi01, vi10
+    nop                          iand vi06, vi06, vi11
+    nop                          iand vi01, vi01, vi11
+    nop                          mfir.w vf28, vi06
+    nop                          mfir.w vf29, vi01
+    clipw.xyz vf26, vf26         nop
+    clipw.xyz vf27, vf27         nop
+    ftoi0.xyz vf30, vf12         sq.xyzw vf28, 2(vi07)
+    ftoi0.xyz vf31, vf13         sq.xyzw vf29, 5(vi07)
+    nop                          nop
+    nop                          nop
+    nop                          fcand vi01, 0x400
+    nop                          isubiu vi08, vi01, 1
+    nop                          fcand vi01, 0x10
+    nop                          isubiu vi09, vi01, 1
+    nop                          ior vi08, vi08, vi12
+    nop                          ior vi09, vi09, vi13
+    nop                          ior vi08, vi08, vi15
+    nop                          ior vi09, vi09, vi12
+    nop                          ior vi08, vi08, vi14
+    nop                          ior vi09, vi09, vi15
+    nop                          iand vi08, vi08, vi11
+    nop                          iand vi09, vi09, vi11
+    nop                          mfir.w vf30, vi08
+    nop                          mfir.w vf31, vi09
+    nop                          iaddiu vi10, vi13, 0
+    nop                          iaddiu vi02, vi12, 0
+    nop                          sq.xyzw vf30, 8(vi07)
+    nop                          sq.xyzw vf31, 11(vi07)
+    nop                          iaddiu vi05, vi05, 4
+    nop                          iaddiu vi07, vi07, 12
+    nop                          ibne vi03, vi00, p2_loop
+    nop                          nop
+    ; ---- finish: tag (vertex count | EOP) and kick
+    nop                          xtop vi02
+    nop                          xitop vi08
+    nop                          iaddiu vi09, vi02, 216
+    nop                          sq.xyzw vf06, 0(vi09)
+    nop                          iadd vi08, vi08, vi11
+    nop                          isw.x vi08, 0(vi09)
+    nop                          nop
+    nop                          xgkick vi09
+    nop                          nop
+    nop[e]                       nop
+    nop                          nop

@@ -162,4 +162,4 @@ Maps need converting again after the props change: run `render` for each map, th
 
 ## Frame captures
 
-If `build/bin/cod4ps2/view.txt` exists (one line: `x y z yaw pitch`, map units and degrees), the client holds the camera there, writes `cod4ps2/shot00.tga` from its own framebuffer and hides the debug overlay. Use one boot per pose: the frame loop does not survive the readback. Delete `view.txt` afterwards. Captures belong in `build/shots`.
+In a development build (`-DCOD4PS2_DEV`, see HARDWARE_TESTING.md) with `build/bin/cod4ps2/view.txt` present (one line: `x y z yaw pitch`, map units and degrees), the client holds the camera there, writes `cod4ps2/shot00.tga` from its own framebuffer and hides the debug overlay. Use one boot per pose: the frame loop does not survive the readback. Delete `view.txt` afterwards. Captures belong in `build/shots`.

@@ -43,6 +43,10 @@ typedef struct {
     /* Frame rate changes of 0.0.6, always on: not saved and not in a menu. A test build can set one to 0. */
     int fix_players, fix_setup, fix_overlap, fix_clip, fix_vu1, fix_lists, fix_sort, fix_strips;
     int bilinear;   /* world texture filtering: 0 trilinear, 1 bilinear */
+    /* frame rate settings, saved */
+    int players_detailed;   /* 0 balanced: a 900-triangle body from 3 m, the full one only closer; 1 the full body out to 7 m */
+    int auto_detail;        /* 1 props and decals give up some detail while the frame is slow; 0 they never do */
+    int half_checks;        /* 1 players hidden behind walls are looked for every other frame (one may show 33 ms late) */
     int class_choice;    /* 0..4 a custom class, 5..9 a stock default class */
     char name[PROFILE_NAME_MAX + 1];
     char address[PROFILE_ADDRESS_MAX + 1];   /* the last address typed in CONNECT TO IP, or "" */

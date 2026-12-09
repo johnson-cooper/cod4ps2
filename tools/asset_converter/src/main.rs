@@ -8,10 +8,12 @@ mod hud;
 mod install;
 mod pak;
 mod players;
+mod simplify;
 mod occlude;
 mod props;
 mod pvs;
 mod render;
+mod rms_survey;
 mod setup;
 mod sounds;
 mod viewmodel;
@@ -477,6 +479,25 @@ fn load_clipmap(args: &[String]) -> Result<std::sync::Arc<assets::zone::clipmap:
     clipmap.ok_or_else(|| "zone has no clipmap asset".to_string())
 }
 
+/// Prints how many world triangles the player-bounds cull keeps for several margins (read-only).
+fn bounds_survey_cmd(args: &[String]) -> Result<(), String> {
+    let map = arg(args, "--map").unwrap_or_else(|| "mp_shipment".into());
+    let w = load_world(args)?;
+    let cm = load_clipmap(args)?;
+    let spawns: Vec<[f32; 3]> = cm.map_ents.as_ref().map(|me| clp::parse_spawns(&me.entity_string)).unwrap_or_default().iter().map(|s| s.origin).collect();
+    let grid = vis::Params::default().grid;
+    print!("{map}:");
+    let mut base = 0usize;
+    for margin in [0.0f32, 64.0, 128.0, 256.0, 512.0, 1024.0] {
+        let (mask, _, _, _) = vis::bounds_keep(&w, &cm, &spawns, grid, margin);
+        let kept = mask.iter().filter(|&&k| k).count();
+        if margin == 0.0 { base = kept; }
+        print!("  m{margin:.0}: {kept}");
+    }
+    println!("  (of {}; margin 0 = {base})", w.indices.len() / 3);
+    Ok(())
+}
+
 fn render_cmd(args: &[String]) -> Result<(), String> {
     let map = arg(args, "--map").unwrap_or_else(|| "mp_shipment".into());
     let root = install::locate(arg(args, "--install").as_deref())?;
@@ -608,6 +629,8 @@ fn main() {
         None => setup::run(&[], true),
         Some("all") => setup::run(&args[1..], false),
         Some("collision") => collision(&args[1..]),
+        Some("bounds-survey") => bounds_survey_cmd(&args[1..]),
+        Some("rms-survey") => args.get(1).map(|p| std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| rms_survey::run(&b)).map(|t| print!("{t}"))).unwrap_or_else(|| usage()),
         Some("validate") => args.get(1).map(|p| validate_file(std::path::Path::new(p))).unwrap_or_else(|| usage()),
         Some("survey") => load_world(&args[1..]).map(|w| print!("{}", render::survey(&w))),
         Some("render") => render_cmd(&args[1..]),
