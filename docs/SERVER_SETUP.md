@@ -80,14 +80,14 @@ The console is far smaller than the PC that serves it. These settings keep it co
 | Players (`sv_maxclients`) | 8 to 12 | Every extra player adds to each snapshot, and the PS2 draws and decodes all of them. Larger matches were not tested on a console. |
 | Message size | Prefer smaller matches | A message of 1300 bytes or more is sent in fragments, one per server frame, so a busy match's snapshots can arrive at a third of the rate. |
 | Maps | The lighter stock maps | Heavy maps (Showdown, Overgrown) run at 20 to 30 frames per second on the maintainer's console and in PCSX2. See [PERFORMANCE.md](PERFORMANCE.md). |
-| Bots | Few, or none | `bot_count` works only on the `cod4e-server` used for development. For CoD4x see section 8 (untested). |
+| Bots | Few, or none | `bot_count` works only on the `cod4e-server` used for development. For CoD4x see section 8. |
 | Restarts | Restart the client when you restart the server | A stale slot on the server can time the new connection out. |
 
 ## 8. Optional: bots with Bot Warfare
 
 A match needs players to be worth testing. [Bot Warfare](https://github.com/ineedbots/iw3_bot_warfare) is a community mod for CoD4 that fills a server with computer-controlled players, and it supports CoD4x servers. It is a separate project with its own licence and maintainers; this project does not include or modify it.
 
-**Status: untested with CoD4PS2.** The steps below follow that project's own instructions. Whether the PS2 client plays correctly on a modded server (`fs_game` set) has not been tried. Treat it as an experiment, and if it fails, run the plain server from section 4.
+**Status: reported working.** The maintainer has played CoD4PS2 on a CoD4x server running Bot Warfare. The steps below follow Bot Warfare's own instructions; versions, maps and the number of bots used in that test were not recorded here. If a setup does not work, run the plain server from section 4 to separate the mod from the rest.
 
 1. Download the latest release from the [Bot Warfare repository](https://github.com/ineedbots/iw3_bot_warfare) and read its README. Use the files for **CoD4x servers** (the folder marked for adding to the root of the server).
 2. Copy them into your CoD4x server folder so that the mod appears under `mods/`. The folder name differs between releases (`mp_bots` in the current CoD4x one, `bots` in older ones): use the name your release has.
