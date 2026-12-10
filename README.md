@@ -140,7 +140,7 @@ The VU1 microprogram is committed in assembled form. After editing `src/renderer
 | `tools/asset_converter/` | `cod4ps2-convert`, which turns your install into PS2 packs |
 | `third_party/cod4-decomp/` | Unmodified asset-reading and simulation crates from cod4-decomp |
 | `tests/` | Desktop tests |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [asset formats](docs/ASSET_FORMAT.md), [network protocol](docs/NETWORK_PROTOCOL.md), [memory budget](docs/MEMORY_BUDGET.md), [performance](docs/PERFORMANCE.md), [porting plan](docs/PORTING_PLAN.md) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [asset formats](docs/ASSET_FORMAT.md), [network protocol](docs/NETWORK_PROTOCOL.md), [memory budget](docs/MEMORY_BUDGET.md), [server setup](docs/SERVER_SETUP.md), [PS2 hardware](docs/PS2_HARDWARE.md), [performance](docs/PERFORMANCE.md), [porting plan](docs/PORTING_PLAN.md) |
 
 ## Credits
 
