@@ -9,7 +9,7 @@ Status: **Milestone 1 measurements, PCSX2 only.** Nothing here is hardware-valid
 | Arena | Size | M1 peak use | Purpose |
 |---|---:|---:|---|
 | perm | 3584 KiB | 0 | boot-to-power-off data |
-| map | 21504 KiB | 87 KiB | per-map geometry (reset on map change) |
+| map | 20864 KiB | 87 KiB | per-map geometry (reset on map change) |
 | tex | 256 KiB | 48 KiB | EE-side texture staging |
 | frame0/frame1 | 512 KiB each | 0 | per-frame scratch, double-buffered |
 | **total** | **26368 KiB** | **135 KiB** | |

@@ -65,10 +65,10 @@ static uint16_t g_tapped;              /* knife, grenade and fire buttons presse
 #ifdef COD4PS2_DEV
 static int g_dev_autoclass;
 #endif
-static WeapFeel g_feel[255];   /* wfeel.tbl: how each weapon sways and bobs (weapon n is entry n - 1) */
+static WeapFeel *g_feel;   /* in the perm arena, not in the image: the image end is what the heap check counts */   /* wfeel.tbl: how each weapon sways and bobs (weapon n is entry n - 1) */
 static unsigned g_feel_n;
 static FeelState g_feel_st;
-static WeapKick g_kk[255];   /* wkick.tbl: the recoil of each weapon */
+static WeapKick *g_kk;   /* wkick.tbl: the recoil of each weapon */
 static unsigned g_kk_n;
 static KickState g_kick_st;
 static uint8_t g_wt_kind[256], g_wt_alt[256];   /* weapons.tbl: explosive kind and alternate-mode weapon */
@@ -660,8 +660,10 @@ int main(int argc, char **argv)
         Arena *perm = mem_arena(ARENA_PERM);
         size_t mark = arena_mark(perm);
         void *wf = NULL;
+        g_feel = (WeapFeel *)arena_alloc(perm, 255u * sizeof(WeapFeel), 8u);
+        mark = arena_mark(perm);   /* the table stays; the file is read after it and let go */
         const long wn = fs_read_file("cod4ps2/wfeel.tbl", perm, &wf);
-        if (wn > 0 && wf) {
+        if (wn > 0 && wf && g_feel) {
             g_feel_n = feel_load((const uint8_t *)wf, (size_t)wn, g_feel, 255u);
             printf("wfeel.tbl: %u weapons\n", g_feel_n);
         }
@@ -672,8 +674,10 @@ int main(int argc, char **argv)
         Arena *perm = mem_arena(ARENA_PERM);
         size_t mark = arena_mark(perm);
         void *wk = NULL;
+        g_kk = (WeapKick *)arena_alloc(perm, 255u * sizeof(WeapKick), 8u);
+        mark = arena_mark(perm);
         const long kn = fs_read_file("cod4ps2/wkick.tbl", perm, &wk);
-        if (kn > 0 && wk) {
+        if (kn > 0 && wk && g_kk) {
             g_kk_n = kick_load((const uint8_t *)wk, (size_t)kn, g_kk, 255u);
             printf("wkick.tbl: %u weapons\n", g_kk_n);
         }
