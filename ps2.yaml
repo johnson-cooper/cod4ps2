@@ -14,6 +14,7 @@ targets:
       - src/collision/clp.c
       - src/collision/clp_trace.c
       - src/sim/pm_stand.c
+      - src/sim/viewfeel.c
       - src/renderer/rms.c
       - src/core/crc32.c
       - src/core/controls.c

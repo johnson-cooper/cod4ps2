@@ -30,7 +30,7 @@ static uint32_t table_words(int t)
     return t < X4T_CLIENT ? ENTITY_WORDS : t == X4T_CLIENT ? CLIENT_WORDS : t == X4T_PLAYER ? PLAYER_WORDS : t == X4T_OBJECTIVE ? OBJ_WORDS : HUD_WORDS;
 }
 
-static int name_table(int name) { return name < X4F_E_TYPE ? X4T_PLAYER : name < X4F_C_TEAM ? 0 : name < X4F_H_TYPE ? X4T_CLIENT : X4T_HUD; }
+static int name_table(int name) { return name >= X4F_BOB_CYCLE ? X4T_PLAYER : name < X4F_E_TYPE ? X4T_PLAYER : name < X4F_C_TEAM ? 0 : name < X4F_H_TYPE ? X4T_CLIENT : X4T_HUD; }
 
 int x4_fields_load(X4Fields *f, const uint8_t *file, size_t len)
 {
@@ -48,8 +48,11 @@ int x4_fields_load(X4Fields *f, const uint8_t *file, size_t len)
             if (get16(file + at + 4u * i) >= table_words(t)) return 0;
         at += 4u * n;
     }
-    if (len - at < 2u || get16(file + at) != X4F_COUNT || len - at - 2u < 2u * X4F_COUNT) return 0;
+    if (len - at < 2u) return 0;
+    const uint32_t named = get16(file + at);
+    if ((named != X4F_COUNT && named != X4F_BOB_CYCLE) || len - at - 2u < 2u * named) return 0;
     for (int i = 0; i < X4F_COUNT; i++) {
+        if ((uint32_t)i >= named) { f->at[i] = X4_NO_FIELD; continue; }
         f->at[i] = (uint16_t)get16(file + at + 2u + 2u * (unsigned)i);
         const uint32_t span = i == X4F_WEAPONS || i == X4F_SLOT_TYPE || i == X4F_SLOT_PARAM || i == X4F_C_NAME || i == X4F_E_EVENTS ? 4u
                             : i == X4F_ORIGIN || i == X4F_VELOCITY || i == X4F_VIEWANGLES || i == X4F_DELTA_ANGLES || i == X4F_E_ORIGIN || i == X4F_E_VELOCITY ? 3u : 1u;
@@ -882,6 +885,11 @@ static const uint32_t *read_player(X4Msg *m, X4Game *g, int32_t time, const uint
     s->sprint_start_max = (int32_t)w[f->at[X4F_SPRINT_MAX]];
     s->move_speed_scale = as_float(w[f->at[X4F_SPEED_SCALE]]);
     s->perks = w[f->at[X4F_PERKS]];
+    if (f->at[X4F_BOB_CYCLE] != X4_NO_FIELD && f->at[X4F_HOLD_BREATH] != X4_NO_FIELD) {
+        s->bob_cycle = (uint8_t)w[f->at[X4F_BOB_CYCLE]];
+        s->hold_breath = as_float(w[f->at[X4F_HOLD_BREATH]]);
+        s->feel_ok = 1;
+    }
     x4_game_shock(g, w);
     return base;
 }

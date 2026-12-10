@@ -164,6 +164,7 @@ fn netfields_cmd(args: &[String]) -> Result<(), String> {
         (16, "type"), (16, "x"), (16, "y"), (16, "z"), (16, "fontScale"), (16, "alignOrg"), (16, "alignScreen"),
         (16, "color.rgba"), (16, "label"), (16, "text"), (16, "value"), (16, "time"), (16, "materialIndex"),
         (16, "fadeStartTime"), (16, "fadeTime"),
+        (14, "bobCycle"), (14, "holdBreathScale"),   // added with the sway and bob (0.0.9): last, so an older file still loads
     ];
     let root = install::locate(arg(args, "--install").as_deref())?;
     let out: PathBuf = arg(args, "--out").map(Into::into).unwrap_or_else(|| "build/data/netfields.tbl".into());
@@ -288,6 +289,52 @@ fn weapons_cmd(args: &[String]) -> Result<(), String> {
             println!("{}: aim fov {fov}, zoom in/out {zin}/{zout}, raise/lower {tin}/{tout} ms", w.name);
         }
     }
+    // wfeel.tbl (WFL1): how each weapon sways and bobs, in the weapons.tbl order: magic, u16 count, then per weapon
+    // u8 flags (1 = looks through a scope overlay, 2 = can aim down the sights) and eight f32: aiming idle amount,
+    // hip idle amount, aiming idle speed, hip idle speed, crouch and prone idle factors, aiming bob factor and
+    // aiming view bob multiplier (the weapon file's fAdsIdleAmount ... fAdsViewBobMult).
+    let mut feel = b"WFL1".to_vec();
+    feel.extend_from_slice(&(table.len() as u16).to_le_bytes());
+    for i in 1..=table.len() as u16 {
+        let w = table.info(i);
+        let def = defs.iter().find(|d| d.internal_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&w.name)));
+        match def {
+            Some(d) => {
+                feel.push((d.overlay_reticle != 0) as u8 | (((d.aim_down_sight != 0) as u8) << 1));
+                for v in [d.ads_idle_amount, d.hip_idle_amount, d.ads_idle_speed, d.hip_idle_speed, d.idle_crouch_factor, d.idle_prone_factor, d.ads_bob_factor, d.ads_view_bob_mult] {
+                    feel.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            None => feel.extend_from_slice(&[0u8; 33]),
+        }
+    }
+    std::fs::write(out.with_file_name("wfeel.tbl"), &feel).map_err(|e| e.to_string())?;
+    // wkick.tbl (WKK1): the recoil of each weapon, in the weapons.tbl order: magic, u16 count, then 28 f32 per weapon:
+    // aiming gun kick (pitch min, max, yaw min, max, accel, speed max, speed decay, static decay), aiming view kick
+    // (pitch min, max, yaw min, max, centre speed), the same two for the hip, then the gun's largest pitch and yaw.
+    let mut kick = b"WKK1".to_vec();
+    kick.extend_from_slice(&(table.len() as u16).to_le_bytes());
+    for i in 1..=table.len() as u16 {
+        let w = table.info(i);
+        let def = defs.iter().find(|d| d.internal_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&w.name)));
+        match def {
+            Some(d) => {
+                for v in [
+                    d.ads_gun_kick_pitch_min, d.ads_gun_kick_pitch_max, d.ads_gun_kick_yaw_min, d.ads_gun_kick_yaw_max,
+                    d.ads_gun_kick_accel, d.ads_gun_kick_speed_max, d.ads_gun_kick_speed_decay, d.ads_gun_kick_static_decay,
+                    d.ads_view_kick_pitch_min, d.ads_view_kick_pitch_max, d.ads_view_kick_yaw_min, d.ads_view_kick_yaw_max, d.ads_view_kick_center_speed,
+                    d.hip_gun_kick_pitch_min, d.hip_gun_kick_pitch_max, d.hip_gun_kick_yaw_min, d.hip_gun_kick_yaw_max,
+                    d.hip_gun_kick_accel, d.hip_gun_kick_speed_max, d.hip_gun_kick_speed_decay, d.hip_gun_kick_static_decay,
+                    d.hip_view_kick_pitch_min, d.hip_view_kick_pitch_max, d.hip_view_kick_yaw_min, d.hip_view_kick_yaw_max, d.hip_view_kick_center_speed,
+                    d.gun_max_pitch, d.gun_max_yaw,
+                ] {
+                    kick.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            None => kick.extend_from_slice(&[0u8; 112]),
+        }
+    }
+    std::fs::write(out.with_file_name("wkick.tbl"), &kick).map_err(|e| e.to_string())?;
     if let Some(dir) = out.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
     std::fs::write(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
     // the same numbering as names, one a line from index 1: a CoD4x server numbers its weapons by its own list

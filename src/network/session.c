@@ -278,6 +278,9 @@ static int read_snapshot_ps(Session *s, BR *r)
     s->client_num = w[PSF_CLIENT_NUM];
     s->ps_weapon = w[PSF_WEAPON];
     s->ads_frac = word_f(w[PSF_WEAPON_POS_FRAC]);
+    s->bob_cycle = (uint8_t)w[PSF_BOB_CYCLE];
+    s->hold_breath = word_f(w[PSF_HOLD_BREATH_SCALE]);
+    s->feel_ok = 1;
     s->weapon_state = w[PSF_WEAPON_STATE];
     s->weap_flags = w[PSF_WEAPON_FLAGS];
     s->perks = w[PSF_PERKS];

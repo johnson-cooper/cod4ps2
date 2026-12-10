@@ -29,6 +29,7 @@
 #include "renderer/scene.h"
 #include "renderer/players.h"
 #include "sim/predict.h"
+#include "sim/viewfeel.h"
 #include "renderer/viewmodel.h"
 #include "renderer/vu1_world.h"
 #include "platform/audio.h"
@@ -61,6 +62,15 @@ static uint16_t g_tapped;              /* knife, grenade and fire buttons presse
 #define ANNOUNCE_MS 3000       /* how long a server announcement stays at most ... */
 #define ANNOUNCE_FADE_MS 1000  /* ... fading out over the last of it */
 #define SWING_MS 450u                   /* how long the knife swing is shown */
+#ifdef COD4PS2_DEV
+static int g_dev_autoclass;
+#endif
+static WeapFeel g_feel[255];   /* wfeel.tbl: how each weapon sways and bobs (weapon n is entry n - 1) */
+static unsigned g_feel_n;
+static FeelState g_feel_st;
+static WeapKick g_kk[255];   /* wkick.tbl: the recoil of each weapon */
+static unsigned g_kk_n;
+static KickState g_kick_st;
 static uint8_t g_wt_kind[256], g_wt_alt[256];   /* weapons.tbl: explosive kind and alternate-mode weapon */
 static int g_sw_req;                   /* triangle pressed since the last usercmd */
 static int g_stance, g_jump_block;     /* wanted stance: 0 stand, 1 crouch, 2 prone; a jump press that only stands up is not also a jump */
@@ -646,6 +656,30 @@ int main(int argc, char **argv)
         }
         arena_reset_to(perm, mark);
     }
+    {   /* cod4ps2/wfeel.tbl (cod4ps2-convert weapons): the scope's sway and the bob, per weapon. Without it the view stays still. */
+        Arena *perm = mem_arena(ARENA_PERM);
+        size_t mark = arena_mark(perm);
+        void *wf = NULL;
+        const long wn = fs_read_file("cod4ps2/wfeel.tbl", perm, &wf);
+        if (wn > 0 && wf) {
+            g_feel_n = feel_load((const uint8_t *)wf, (size_t)wn, g_feel, 255u);
+            printf("wfeel.tbl: %u weapons\n", g_feel_n);
+        }
+        arena_reset_to(perm, mark);
+        feel_reset(&g_feel_st);
+    }
+    {   /* cod4ps2/wkick.tbl (cod4ps2-convert weapons): the recoil, per weapon. Without it the old generic kick is used. */
+        Arena *perm = mem_arena(ARENA_PERM);
+        size_t mark = arena_mark(perm);
+        void *wk = NULL;
+        const long kn = fs_read_file("cod4ps2/wkick.tbl", perm, &wk);
+        if (kn > 0 && wk) {
+            g_kk_n = kick_load((const uint8_t *)wk, (size_t)kn, g_kk, 255u);
+            printf("wkick.tbl: %u weapons\n", g_kk_n);
+        }
+        arena_reset_to(perm, mark);
+        kick_reset(&g_kick_st);
+    }
     NetAddr4 join_to = { { 0 }, 0 };   /* the server being joined, as the join screen names it */
     static Huff huff;
     int huff_ok = 0;
@@ -700,6 +734,7 @@ int main(int argc, char **argv)
         data = NULL;
 #ifdef COD4PS2_DEV
         if (fs_read_file("cod4ps2/autojoin.txt", perm, &data) >= 0 && local_server[0]) {
+            g_dev_autoclass = 1;   /* and spawns with the class in profile.txt, with no one at the pad */
             if (net_set_server(local_server)) printf("net: joining server.txt (autojoin)\n");
             master_parse_addresses(local_server, strlen(local_server), &join_to, 1);
         } else
@@ -1017,6 +1052,13 @@ int main(int argc, char **argv)
                     session_command(&sess, mr);
                     printf("net: team menu answered (server id %d)\n", sess.server_id);
                 } else if (strcmp(sess.open_menu, "changeclass_marines") == 0 || strcmp(sess.open_menu, "changeclass_opfor") == 0) {
+#ifdef COD4PS2_DEV
+                    if (g_dev_autoclass) {
+                        char cmd[SESSION_CMD_MAX];
+                        snprintf(cmd, sizeof cmd, "mr %d changeclass %s", sess.server_id, profile_class_response(&g_profile));
+                        session_command(&sess, cmd);
+                    } else
+#endif
                     menu_open_class();   /* MENU_CLASS answers it */
                     printf("net: choose a class (%s)\n", sess.open_menu);
                 }
@@ -1177,8 +1219,57 @@ int main(int argc, char **argv)
             } else predict_reset(&g_pred);
             eye_now += (eye - eye_now) * (dt * 12.0f < 1.0f ? dt * 12.0f : 1.0f);   /* stance changes ease */
             cam.x = at[0] * 0.0254f; cam.y = (at[2] + eye_now) * 0.0254f; cam.z = at[1] * 0.0254f;
-            cam.yaw = 1.5707963f - aim_yaw * 0.017453292f;
-            cam.pitch = -aim_pitch * 0.017453292f;
+            float sway[3] = { 0.0f, 0.0f, 0.0f };   /* the scope's idle sway, as the original game moves the view */
+            {
+                static uint32_t last_snap;
+                static uint8_t last_cycle;
+                static float cycle_rate, cycle_base, cycle_age;
+                static int moved;
+                cycle_age += dt;
+                if (sess.snap_num != last_snap) {   /* the step phase arrives with the snapshots: carry it on between them */
+                    const unsigned step = (unsigned)(uint8_t)(sess.bob_cycle - last_cycle);
+                    const float gap = cycle_age > 0.02f ? cycle_age : 0.02f;
+                    cycle_rate = step < 128u ? (float)step * (6.2831853f / 255.0f) / gap : 0.0f;
+                    cycle_base = (float)sess.bob_cycle * (6.2831853f / 255.0f);
+                    cycle_age = 0.0f;
+                    last_cycle = sess.bob_cycle;
+                    last_snap = sess.snap_num;
+                    moved = 1;
+                }
+                {   /* the server starts its sway clock at the spawn: start ours there too, so that the two keep step */
+                    static int was_alive;
+                    const int alive = sess.health > 0;
+                    if (alive && !was_alive) { feel_reset(&g_feel_st); kick_reset(&g_kick_st); }
+                    was_alive = alive;
+                }
+                if (g_feel_n && sess.feel_ok && sess.health > 0 && !sess.follow && moved) {
+                    FeelIn fi;
+                    memset(&fi, 0, sizeof fi);
+                    const unsigned w = sess.ps_weapon;
+                    fi.w = w >= 1u && w <= g_feel_n ? &g_feel[w - 1u] : NULL;
+                    fi.ads = g_aim;
+                    fi.hold_breath = sess.hold_breath;
+                    fi.speed = 0.0f;   /* no walking bob: only the idle sway of the scope is used */
+                    fi.prone = (sess.pm_flags & 1u) != 0;
+                    fi.crouch = !fi.prone && (sess.pm_flags & 2u) != 0;
+                    fi.sprint = (sess.pm_flags & (1u << 15)) != 0;
+                    fi.dt = dt;
+                    fi.bob_phase = cycle_base + 6.2831853f + cycle_rate * (cycle_age < 0.15f ? cycle_age : 0.15f);
+                    feel_view(&g_feel_st, &fi, sway);
+#ifdef COD4PS2_DEV
+                    {   /* development: what the sway does, for the PCSX2 checks */
+                        static unsigned n;
+                        if (++n % 90u == 0u) printf("feel: weapon %u ads %.2f breath %.2f speed %.0f cycle %u sway %.3f %.3f %.3f\n", w, (double)fi.ads, (double)fi.hold_breath, (double)fi.speed, (unsigned)sess.bob_cycle, (double)sway[0], (double)sway[1], (double)sway[2]);
+                    }
+#endif
+                }
+            }
+            if (g_kk_n && g_profile.view_motion) {   /* the kick of the last shots moves the view, and settles */
+                sway[0] += g_kick_st.vk_ang[0];
+                sway[1] += g_kick_st.vk_ang[1];
+            }
+            cam.yaw = 1.5707963f - (aim_yaw + sway[1]) * 0.017453292f;
+            cam.pitch = -(aim_pitch + sway[0]) * 0.017453292f;
             accum = 0.0f;
         }
         while (!net_drive && accum >= SIM_DT && steps < MAX_SIM_STEPS) {
@@ -1438,7 +1529,17 @@ int main(int argc, char **argv)
                 /* a shot is a drop in the held weapon's clip; weapon states 1-4 are raise/drop, 7-11 reloading, 22-24 sprinting */
                 const unsigned ci = g_wt_ok ? g_wt_clip[w] : 128u;
                 const int32_t clip = ci < 128u ? sess.inv_clip[ci] : 0;
-                if (w == last_weapon && clip < last_clip) { kick = 1.0f; audio_fire(); rumble(net_ms, 70u, 0u); }
+                if (w == last_weapon && clip < last_clip) {
+                    kick = 1.0f; audio_fire(); rumble(net_ms, 70u, 0u);
+                    if (w <= g_kk_n) kick_fire(&g_kick_st, &g_kk[w - 1u], g_aim);
+                }
+                {   /* the recoil moves on, and the gun follows the weapon's own kick */
+                    static uint32_t kick_ms;
+                    float kdt = kick_ms ? (float)(net_ms - kick_ms) * 0.001f : 0.0f;
+                    if (kdt > 0.1f) kdt = 0.1f;
+                    kick_ms = net_ms;
+                    if (w <= g_kk_n) kick_step(&g_kick_st, &g_kk[w - 1u], g_aim, kdt);
+                }
                 last_clip = clip;
                 const unsigned ws = (unsigned)sess.weapon_state;
                 static uint32_t reload_from;
@@ -1468,10 +1569,11 @@ int main(int argc, char **argv)
                 lower += (want - lower) * 0.2f;
                 if (fabsf(want - lower) < 0.02f) lower = want;   /* settle exactly, so the resting weapon is not rebuilt every frame */
                 if (kick < 0.03f) kick = 0.0f;
+                const float gun_kick = kick;   /* the gun is drawn in view space and kicks back as it always did; the view kicks by the weapon's own numbers */
                 {
                     static unsigned frames;
                     const uint32_t t0 = ee_cycles();
-                    (void)viewmodel_draw(gs, g_aim_fov, g_aim, kick, lower, reload, sprint, swing);
+                    (void)viewmodel_draw(gs, g_aim_fov, g_aim, gun_kick, lower, reload, sprint, swing);
                     frames++;
                     perf_add(PERF_GUN, ee_cycles() - t0);
                     if (kick > 0.7f)   /* the first two frames after a shot */

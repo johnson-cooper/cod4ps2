@@ -99,6 +99,9 @@ typedef struct {
     uint32_t client_num;   /* playerstate: whose eyes the snapshot is from (own client number, or the followed player's) */
     float view_height;   /* eye height above the origin (inches): 60 standing, less crouched or prone */
     float ads_frac;   /* weapon position fraction: 0 hip, 1 aimed down sights */
+    float hold_breath;   /* how much the scope sways: 1 breathing, towards 0 while the breath is held */
+    uint8_t bob_cycle;   /* the step phase of walking, 0..255 for one cycle */
+    uint8_t feel_ok;     /* the two above came from the server */
     uint32_t weapon_state;   /* playerstate weapon state (ready, fire, reload, melee ...) */
     uint32_t ps_weapon;   /* playerstate weapon index the server says is held */
     uint8_t ps_camo;      /* which model of it the server says it has: 0 plain, 1..6 a camouflage */

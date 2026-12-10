@@ -152,6 +152,14 @@ Written by `cod4ps2-convert players --map NAME` (format "PLM2": six bodies, alli
 
 `"WTB5"`, u16 count, then 14 bytes per weapon in server index order (1..count): u8 clip type, u8 ammo type, u8 primary, u8 move scale and u8 aiming move scale (hundredths), u8 aiming field of view (degrees), u8 zoom-in and u8 zoom-out fraction (hundredths), u16 raise ms, u16 lower ms, u8 explosive kind (1 frag, 2 smoke, 3 flash, 4 concussion, 5 rocket/launched, 6 C4, 7 claymore), u8 alternate-mode weapon index. `snd/explode.adp` and `snd/flashbang.adp` are the two blast clips.
 
+## wfeel.tbl (WFL1)
+
+`"WFL1"`, u16 count, then 33 bytes per weapon in the `weapons.tbl` order: u8 flags (1 looks through a scope overlay, 2 can aim down the sights) and eight little-endian f32: aiming idle amount, hip idle amount, aiming idle speed, hip idle speed, crouch idle factor, prone idle factor, aiming bob factor, aiming view bob multiplier. Written by `cod4ps2-convert weapons` next to `weapons.tbl`. Without it the view does not sway or bob. Install-derived: do not commit or share it.
+
+## wkick.tbl (WKK1)
+
+`"WKK1"`, u16 count, then 28 little-endian f32 per weapon in the `weapons.tbl` order: gun kick for the sights (pitch min, max, yaw min, max, accel, speed max, speed decay, static decay), view kick for the sights (pitch min, max, yaw min, max, centre speed), the same two for the hip, then the gun's largest pitch and yaw. Written by `cod4ps2-convert weapons`. Without it the old generic kick is used. Install-derived: do not commit or share it.
+
 ## classes.tbl
 
 Text, made by `cod4ps2-convert classes` from the install's stats table: `W <stat id> P|S <reference> <attachment mask>` for primaries and sidearms, `G <id> <reference>` for special grenades, `K <id> <perk slot> <reference>` for perks. It is install-derived: do not commit or share it.

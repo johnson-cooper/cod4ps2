@@ -30,8 +30,11 @@ enum {
     X4F_C_TEAM, X4F_C_NAME,
     X4F_H_TYPE, X4F_H_X, X4F_H_Y, X4F_H_Z, X4F_H_SCALE, X4F_H_ALIGN_ORG, X4F_H_ALIGN_SCREEN, X4F_H_COLOR, X4F_H_LABEL,
     X4F_H_TEXT, X4F_H_VALUE, X4F_H_TIME, X4F_H_MATERIAL, X4F_H_FADE_START, X4F_H_FADE_TIME,
+    X4F_BOB_CYCLE, X4F_HOLD_BREATH,   /* player state again; last so a netfields.tbl from before the sway work still loads (they read as missing) */
     X4F_COUNT
 };
+
+#define X4_NO_FIELD 0xFFFFu   /* the position of a named field the file does not have */
 
 typedef struct {
     const uint8_t *table[X4_TABLES];   /* 4 bytes a field: u16 word position, i8 width code, u8 hint */

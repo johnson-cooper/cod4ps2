@@ -130,6 +130,7 @@ void profile_defaults(Profile *p)
     p->volume = 10;
     p->bilinear = 1;   /* world texture filtering */
     p->auto_detail = 1;
+    p->view_motion = 1;
     p->class_choice = 5;
     profile_set_name(p, "CoD4PS2");
     for (int c = 0; c < PROFILE_CLASSES; c++) {
@@ -160,6 +161,7 @@ static const struct { const char *name; size_t at; int lo, hi; } OPTIONS[] = {
     { "detailed_players", offsetof(Profile, players_detailed), 0, 1 },
     { "auto_detail", offsetof(Profile, auto_detail), 0, 1 },
     { "half_checks", offsetof(Profile, half_checks), 0, 1 },
+    { "view_motion", offsetof(Profile, view_motion), 0, 1 },
 };
 #define N_OPTIONS (sizeof OPTIONS / sizeof OPTIONS[0])
 

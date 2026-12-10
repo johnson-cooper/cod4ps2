@@ -5,6 +5,8 @@ New-Item -ItemType Directory -Force $dst | Out-Null
 Copy-Item "$root\build\data\maps\*" $dst -Force
 Get-ChildItem $dst | Select-Object Name, Length
 if (Test-Path "$root\build\data\weapons.tbl") { Copy-Item "$root\build\data\weapons.tbl" "$root\build\bin\cod4ps2\weapons.tbl" -Force }
+if (Test-Path "$root\build\data\wfeel.tbl") { Copy-Item "$root\build\data\wfeel.tbl" "$root\build\bin\cod4ps2\wfeel.tbl" -Force }
+if (Test-Path "$root\build\data\wkick.tbl") { Copy-Item "$root\build\data\wkick.tbl" "$root\build\bin\cod4ps2\wkick.tbl" -Force }
 if (Test-Path "$root\build\data\weapons.nam") { Copy-Item "$root\build\data\weapons.nam" "$root\build\bin\cod4ps2" -Force }
 
 # Further converted levels (build/data/<name>/<map>.{pak,points,rnd}) are staged beside Shipment; the client loads the one the server is on.

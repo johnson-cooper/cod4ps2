@@ -9,7 +9,7 @@ in C for the PS2's own hardware. It joins a CoD4x server over the network adapte
 
 ## Status
 
-Early, playable, and rough in places. Version 0.0.8 is a public preview.
+Early, playable, and rough in places. Version 0.0.9 is a public preview.
 
 | Where | State |
 |---|---|

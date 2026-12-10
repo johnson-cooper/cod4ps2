@@ -222,7 +222,7 @@ int menu_take_dirty(void)
     return d;
 }
 
-enum { OPT_VOLUME = 0, OPT_OVERLAY, OPT_FILTER, OPT_PLAYERS, OPT_DETAIL, OPT_CHECKS, OPT_UNLOCK, OPT_NAME, OPT_COUNT };
+enum { OPT_VOLUME = 0, OPT_OVERLAY, OPT_FILTER, OPT_PLAYERS, OPT_DETAIL, OPT_CHECKS, OPT_MOTION, OPT_UNLOCK, OPT_NAME, OPT_COUNT };
 enum { CTL_SENS_H = 0, CTL_SENS_V, CTL_SENS_ADS, CTL_INVERT, CTL_CURVE, CTL_DZ_MOVE, CTL_DZ_LOOK, CTL_STICKS, CTL_BUTTONS,
        CTL_AIM, CTL_SPRINT, CTL_VIBRATION, CTL_SHOW, CTL_RESET, CTL_COUNT };
 static const char *const CURVE_NAMES[CURVE_COUNT] = { "LINEAR", "SMOOTH", "PRECISE" };
@@ -332,6 +332,7 @@ static void option_step(int row, int step)
     else if (row == OPT_PLAYERS) g_pf->players_detailed = !g_pf->players_detailed;
     else if (row == OPT_DETAIL) g_pf->auto_detail = !g_pf->auto_detail;
     else if (row == OPT_CHECKS) g_pf->half_checks = !g_pf->half_checks;
+    else if (row == OPT_MOTION) g_pf->view_motion = !g_pf->view_motion;
     else if (row == OPT_UNLOCK) g_pf->unlock_all = !g_pf->unlock_all;
     else return;
     g_dirty = 1;
@@ -578,6 +579,7 @@ void menu_draw(GSGLOBAL *gs)
         snprintf(rows[OPT_PLAYERS], sizeof rows[0], "PLAYER MODELS     %s", g_pf->players_detailed ? "DETAILED" : "BALANCED");
         snprintf(rows[OPT_DETAIL], sizeof rows[0], "DISTANT DETAIL    %s", g_pf->auto_detail ? "AUTO" : "FULL");
         snprintf(rows[OPT_CHECKS], sizeof rows[0], "HIDDEN CHECKS     %s", g_pf->half_checks ? "HALF" : "FULL");
+        snprintf(rows[OPT_MOTION], sizeof rows[0], "RECOIL VIEW KICK  %s", g_pf->view_motion ? "ORIGINAL" : "OFF");
         snprintf(rows[OPT_UNLOCK], sizeof rows[0], "UNLOCK ALL         %s", g_pf->unlock_all ? "ON" : "OFF");
         snprintf(rows[OPT_NAME], sizeof rows[0], "PLAYER NAME        %s", g_pf->name);
         for (int i = 0; i < OPT_COUNT; i++) text(40, 100 + i * 28, i == OPT_NAME ? 1 : 2, i == cur ? GOLD : WHITE, rows[i]);
@@ -585,6 +587,7 @@ void menu_draw(GSGLOBAL *gs)
              : cur == OPT_PLAYERS ? "BALANCED: LIGHTER BODIES 3-7 M AWAY"
              : cur == OPT_DETAIL ? "AUTO: FEWER PROPS AND DECALS WHEN SLOW"
              : cur == OPT_CHECKS ? "HALF: HIDDEN PLAYERS EVERY OTHER FRAME"
+             : cur == OPT_MOTION ? "ORIGINAL: THE VIEW KICKS WITH EACH SHOT. OFF: IT STAYS STILL"
              : "LEFT/RIGHT CHANGE   O BACK";
         break;
     }

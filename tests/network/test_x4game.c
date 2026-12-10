@@ -81,6 +81,15 @@ static void test_fields(X4Fields *f)
     CHECK(x4_fields_load(f, file, n_file) == 0);
     make_fields();
     CHECK(x4_fields_load(f, file, n_file) == 1);
+    CHECK(f->at[X4F_BOB_CYCLE] == 0 && f->at[X4F_HOLD_BREATH] == 0);
+    {   /* a file from before the sway work names two fields fewer: it still loads, the two read as missing */
+        const size_t at_count = n_file - 2u - 2u * X4F_COUNT;
+        file[at_count] = (uint8_t)X4F_BOB_CYCLE; file[at_count + 1] = (uint8_t)(X4F_BOB_CYCLE >> 8);
+        CHECK(x4_fields_load(f, file, at_count + 2u + 2u * X4F_BOB_CYCLE) == 1);
+        CHECK(f->at[X4F_BOB_CYCLE] == X4_NO_FIELD && f->at[X4F_HOLD_BREATH] == X4_NO_FIELD);
+        CHECK(f->at[X4F_PERKS] == 0);
+    }
+    make_fields();
 }
 
 static Session sess;
