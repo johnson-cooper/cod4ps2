@@ -80,10 +80,34 @@ The console is far smaller than the PC that serves it. These settings keep it co
 | Players (`sv_maxclients`) | 8 to 12 | Every extra player adds to each snapshot, and the PS2 draws and decodes all of them. Larger matches were not tested on a console. |
 | Message size | Prefer smaller matches | A message of 1300 bytes or more is sent in fragments, one per server frame, so a busy match's snapshots can arrive at a third of the rate. |
 | Maps | The lighter stock maps | Heavy maps (Showdown, Overgrown) run at 20 to 30 frames per second on the maintainer's console and in PCSX2. See [PERFORMANCE.md](PERFORMANCE.md). |
-| Bots | `bot_count` only on the `cod4e-server` used for development | CoD4x has its own bot options; none were tested here. |
+| Bots | Few, or none | `bot_count` works only on the `cod4e-server` used for development. For CoD4x see section 8 (untested). |
 | Restarts | Restart the client when you restart the server | A stale slot on the server can time the new connection out. |
 
-## 8. If it will not join
+## 8. Optional: bots with Bot Warfare
+
+A match needs players to be worth testing. [Bot Warfare](https://github.com/ineedbots/iw3_bot_warfare) is a community mod for CoD4 that fills a server with computer-controlled players, and it supports CoD4x servers. It is a separate project with its own licence and maintainers; this project does not include or modify it.
+
+**Status: untested with CoD4PS2.** The steps below follow that project's own instructions. Whether the PS2 client plays correctly on a modded server (`fs_game` set) has not been tried. Treat it as an experiment, and if it fails, run the plain server from section 4.
+
+1. Download the latest release from the [Bot Warfare repository](https://github.com/ineedbots/iw3_bot_warfare) and read its README. Use the files for **CoD4x servers** (the folder marked for adding to the root of the server).
+2. Copy them into your CoD4x server folder so that the mod appears under `mods/`. The folder name differs between releases (`mp_bots` in the current CoD4x one, `bots` in older ones): use the name your release has.
+3. Add the mod to the start-up line:
+
+```powershell
+.\cod4x18_dedrun.exe +set dedicated 1 +set net_ip 192.168.1.20 +set net_port 28960 +set sv_noauth 1 +set sv_pure 0 +set fs_game "mods/mp_bots" +map mp_shipment
+```
+
+4. Useful settings (in the mod's own config or `server.cfg`; the full list is in its README):
+
+| Setting | Meaning |
+|---|---|
+| `bots_main` | Turns the bot logic on. |
+| `bots_skill_min` / `bots_skill_max` | Difficulty range of the bots. |
+| `bots_main_firstIsHost 0` | The first player to join is host by default, with access to the in-game bot menu. Set this to 0 on any server others can reach. |
+
+Keep the number of bots plus players inside the `sv_maxclients` you chose in section 7. Every bot is another player in each snapshot sent to the console, so fewer bots keep the PS2 smoother.
+
+## 9. If it will not join
 
 | What you see | Likely cause |
 |---|---|
