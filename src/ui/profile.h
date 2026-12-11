@@ -47,6 +47,7 @@ typedef struct {
     int players_detailed;   /* 0 balanced: a 900-triangle body from 3 m, the full one only closer; 1 the full body out to 7 m */
     int auto_detail;        /* 1 props and decals give up some detail while the frame is slow; 0 they never do */
     int view_motion;        /* 1 the scope sways (L3 holds the breath) and the view bobs as in the original; 0 the view stays still */
+    int vu1_program;        /* the world's VU1 program: 0 original strip program, 1 pipelined (revision 1), 2 pipelined (revision 2, default) */
     int half_checks;        /* 1 players hidden behind walls are looked for every other frame (one may show 33 ms late) */
     int class_choice;    /* 0..4 a custom class, 5..9 a stock default class */
     char name[PROFILE_NAME_MAX + 1];

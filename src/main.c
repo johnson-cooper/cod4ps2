@@ -1325,6 +1325,7 @@ int main(int argc, char **argv)
         aim_update(&sess, &pad, net_drive, dt, net_ms);
         gfx_set_narrow_clear(g_profile.fix_setup);
         scene_set_bilinear(g_profile.bilinear);
+        scene_set_pipe(g_profile.vu1_program);
         players_set_mid(!g_profile.players_detailed);
         scene_set_pressure(g_profile.auto_detail ? -1 : 0);
         g_trace_stagger = g_profile.half_checks;

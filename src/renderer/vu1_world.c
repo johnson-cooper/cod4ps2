@@ -61,7 +61,7 @@ static uint64_t g_last_state[6];
 typedef struct { uint64_t w[5]; } RunKey;   /* what 905..909 depend on besides the GS state: prim, zbias | fade_a, fade_b | cx, cy | za | guard_px | near_z */
 static RunKey g_last_key;
 static int g_have_state;
-static int g_pipe_code;                    /* strips with a throughput-scheduled program: 1 = vu1_world_pipe.vsm, 2 = vu1_world_pipe2.vsm */
+static int g_pipe_code = 2;                /* strips with a throughput-scheduled program (default 2): 0 = vu1_world_strip.vsm, 1 = vu1_world_pipe.vsm, 2 = vu1_world_pipe2.vsm */
 static int g_fast_code;                    /* the paired microprogram (vu1_world_fast.vsm) */
 static unsigned g_ntags, g_nblk, g_stat_tris, g_stat_chunks, g_stat_batches, g_pend_tris, g_pend_chunks, g_pend_batches;
 
