@@ -223,7 +223,13 @@ int menu_take_dirty(void)
 }
 
 enum { OPT_VOLUME = 0, OPT_OVERLAY, OPT_FILTER, OPT_PLAYERS, OPT_DETAIL, OPT_CHECKS, OPT_VU1, OPT_MOTION, OPT_UNLOCK, OPT_PERF, OPT_NAME, OPT_COUNT };
-enum { PF_REACT = 0, PF_CUT, PF_FLOOR, PF_BODIES, PF_RESET, PF_COUNT };
+enum { PF_CAP = 0, PF_REACT, PF_CUT, PF_FLOOR, PF_BODIES, PF_RESET, PF_COUNT };
+/* with the cap switched off only CAP, BODIES and RESET are listed; the cursor counts listed rows */
+static int perf_row(int vis)
+{
+    static const int off_rows[3] = { PF_CAP, PF_BODIES, PF_RESET };
+    return g_pf->perf_cap ? vis : (vis >= 0 && vis < 3 ? off_rows[vis] : PF_RESET);
+}
 enum { CTL_SENS_H = 0, CTL_SENS_V, CTL_SENS_ADS, CTL_INVERT, CTL_CURVE, CTL_DZ_MOVE, CTL_DZ_LOOK, CTL_STICKS, CTL_BUTTONS,
        CTL_AIM, CTL_SPRINT, CTL_VIBRATION, CTL_SHOW, CTL_RESET, CTL_COUNT };
 static const char *const CURVE_NAMES[CURVE_COUNT] = { "LINEAR", "SMOOTH", "PRECISE" };
@@ -241,7 +247,7 @@ static int item_count(int screen)
     case S_PICK: return g_picks;
     case S_OPTIONS: return OPT_COUNT;
     case S_CONTROLS: return CTL_COUNT;
-    case S_PERF: return PF_COUNT;
+    case S_PERF: return g_pf->perf_cap ? PF_COUNT : 3;
     case S_SERVERS: return (int)browser_count();
     default: return 0;
     }
@@ -345,6 +351,7 @@ static void perf_step(int row, int step)
 {
     Profile *p = g_pf;
     switch (row) {
+    case PF_CAP: p->perf_cap = !p->perf_cap; break;
     case PF_REACT: p->perf_react = bounded(p->perf_react + step, 0, 10); break;
     case PF_CUT: p->perf_cut = bounded(p->perf_cut + step, 1, 10); break;
     case PF_FLOOR: p->perf_floor = bounded(p->perf_floor + step, 0, 9); break;
@@ -407,7 +414,7 @@ MenuResult menu_input(const PadState *pad, int net_ready)
     if (p & (PB_UP | PB_DOWN)) g_note[0] = 0;
     if (s == S_OPTIONS && step) option_step(*cur, step);
     if (s == S_CONTROLS && step) control_step(*cur, step);
-    if (s == S_PERF && step) perf_step(*cur, step);
+    if (s == S_PERF && step) perf_step(perf_row(*cur), step);
     if (s == S_SERVERS) {
         if (p & (PB_UP | PB_DOWN | PB_LEFT | PB_RIGHT | PB_SQUARE)) g_forget = -1;
         if (p & PB_SQUARE) {
@@ -460,10 +467,10 @@ MenuResult menu_input(const PadState *pad, int net_ready)
             else control_step(*cur, 1);
             break;
         case S_PERF:
-            if (*cur == PF_RESET) {
-                g_pf->perf_react = 5; g_pf->perf_cut = 5; g_pf->perf_floor = 3; g_pf->perf_bodies = 0;
+            if (perf_row(*cur) == PF_RESET) {
+                g_pf->perf_cap = 1; g_pf->perf_react = 5; g_pf->perf_cut = 5; g_pf->perf_floor = 3; g_pf->perf_bodies = 0;
                 g_dirty = 1; snprintf(g_note, sizeof g_note, "PERFORMANCE IS BACK TO DEFAULT");
-            } else perf_step(*cur, 1);
+            } else perf_step(perf_row(*cur), 1);
             break;
         case S_SERVERS:
             if (*cur < n) { r.action = MENU_CONNECT; r.to = browser_entry((unsigned)*cur)->addr; menu_open_join(); }
@@ -628,38 +635,38 @@ void menu_draw(GSGLOBAL *gs)
         static const unsigned floors[10] = { 4, 6, 8, 10, 14, 18, 24, 32, 44, 60 };
         static const char *const bodies[4] = { "HIDE AFTER 1.5 S", "HIDE AFTER 3 S", "HIDE AFTER 6 S", "NEVER HIDE" };
         char bar[24];
-        int y = 70;
+        const int sel = perf_row(cur);
+        int y = 70, slot = 0;
         text(40, y, 1, GREEN, "A SLOW FRAME DRAWS LESS FAR WORLD.");
         text(40, y + 14, 1, GREEN, "DEFAULTS ARE THE TESTED VALUES.");
         y += 44;
-        {
-            const int v = p->perf_react;
+        snprintf(line, sizeof line, "TRIANGLE CAP          %s", p->perf_cap ? "ON" : "OFF");
+        text(40, y + 26 * slot++, 1, sel == PF_CAP ? GOLD : WHITE, line);
+        if (p->perf_cap) {
+            int v = p->perf_react;
             for (int i = 0; i < 10; i++) bar[i] = i < v ? '=' : '-';
             bar[10] = 0;
             snprintf(line, sizeof line, "FRAME RATE PRIORITY   [%s] %d", bar, v);
-            text(40, y, 1, cur == PF_REACT ? GOLD : WHITE, line);
-        }
-        {
-            const int v = p->perf_cut;
+            text(40, y + 26 * slot++, 1, sel == PF_REACT ? GOLD : WHITE, line);
+            v = p->perf_cut;
             for (int i = 0; i < 10; i++) bar[i] = i < v ? '=' : '-';
             bar[10] = 0;
             snprintf(line, sizeof line, "HOW HARD IT CUTS      [%s] %d", bar, v);
-            text(40, y + 26, 1, cur == PF_CUT ? GOLD : WHITE, line);
-        }
-        {
-            const int v = p->perf_floor;
+            text(40, y + 26 * slot++, 1, sel == PF_CUT ? GOLD : WHITE, line);
+            v = p->perf_floor;
             for (int i = 0; i < 10; i++) bar[i] = i <= v ? '=' : '-';
             bar[10] = 0;
             snprintf(line, sizeof line, "LEAST WORLD DETAIL    [%s] %uK", bar, floors[v]);
-            text(40, y + 52, 1, cur == PF_FLOOR ? GOLD : WHITE, line);
+            text(40, y + 26 * slot++, 1, sel == PF_FLOOR ? GOLD : WHITE, line);
         }
         snprintf(line, sizeof line, "BODIES WITHOUT A GUN   %s", bodies[p->perf_bodies & 3]);
-        text(40, y + 78, 1, cur == PF_BODIES ? GOLD : WHITE, line);
-        text(40, y + 104, 1, cur == PF_RESET ? GOLD : WHITE, "RESET TO DEFAULTS");
-        help = cur == PF_REACT ? "HIGHER: STEADIER FPS. LOWER: MORE DETAIL"
-             : cur == PF_CUT ? "HIGHER: DROPS MORE DETAIL AT ONCE"
-             : cur == PF_FLOOR ? "FEWEST WORLD TRIANGLES. HIGHER: PRETTIER"
-             : cur == PF_BODIES ? "A BODY WITH A DROPPED GUN IS KEPT"
+        text(40, y + 26 * slot++, 1, sel == PF_BODIES ? GOLD : WHITE, line);
+        text(40, y + 26 * slot, 1, sel == PF_RESET ? GOLD : WHITE, "RESET TO DEFAULTS");
+        help = sel == PF_CAP ? "OFF: THE WORLD IS NEVER CUT BY FRAME TIME"
+             : sel == PF_REACT ? "HIGHER: STEADIER FPS. LOWER: MORE DETAIL"
+             : sel == PF_CUT ? "HIGHER: DROPS MORE DETAIL AT ONCE"
+             : sel == PF_FLOOR ? "FEWEST WORLD TRIANGLES. HIGHER: PRETTIER"
+             : sel == PF_BODIES ? "A BODY WITH A DROPPED GUN IS KEPT"
              : "X SELECT   O BACK";
         break;
     }

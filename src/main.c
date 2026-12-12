@@ -1330,6 +1330,7 @@ int main(int argc, char **argv)
         players_set_mid(!g_profile.players_detailed);
         scene_set_pressure(g_profile.auto_detail ? -1 : 0);
         scene_set_tuning(g_profile.perf_react, g_profile.perf_cut, g_profile.perf_floor);
+        scene_set_tri_cap(g_profile.perf_cap);
         g_trace_stagger = g_profile.half_checks;
         scene_set_fixes(g_profile.fix_setup, g_profile.fix_overlap, g_profile.fix_clip, g_profile.fix_vu1, g_profile.fix_lists, g_profile.fix_sort);
         scene_set_fov(g_aim_fov);   /* aiming down sights narrows the view */

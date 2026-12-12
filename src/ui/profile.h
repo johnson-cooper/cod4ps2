@@ -49,6 +49,7 @@ typedef struct {
     int view_motion;        /* 1 the scope sways (L3 holds the breath) and the view bobs as in the original; 0 the view stays still */
     int vu1_program;        /* the world's VU1 program: 0 original strip program, 1 pipelined (revision 1), 2 pipelined (revision 2, default) */
     /* performance sliders (OPTIONS > PERFORMANCE), saved; the defaults are the tested behaviour */
+    int perf_cap;           /* 0/1 the per view triangle cap (default on); off leaves the solid world unlimited by frame time */
     int perf_react;         /* 0..10 how early the world gives up detail: 0 only once a frame misses 33 ms, 5 at 29 ms, 10 at 25 ms */
     int perf_cut;           /* 1..10 how much one update may cut, in tenths (5 = half) */
     int perf_floor;         /* 0..9 index of the fewest solid world triangles it may fall to (10 000 at 3) */

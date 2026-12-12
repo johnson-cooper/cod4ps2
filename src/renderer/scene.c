@@ -429,6 +429,7 @@ static unsigned g_solid_max = SOLID_BATCH_MAX;
 #define SOLID_SCALE_K 2.0f         /* the solid triangles are only part of the frame, so they are cut by this times the excess share */
 #define SOLID_CUT_MAX 0.5f         /* the largest cut of one update */
 static unsigned g_solid_tris_max = SOLID_TRIS_MAX;
+static int g_tri_cap_on = 1;   /* OPTIONS > PERFORMANCE switch; off keeps the limit at SOLID_TRIS_MAX */
 /* The values above as the player sets them (OPTIONS > PERFORMANCE, scene_set_tuning); these are the defaults. */
 static float g_slow_ms = SOLID_SLOW_MS, g_calm_ms = SOLID_CALM_MS, g_target_ms = SOLID_TARGET_MS, g_cut_max = SOLID_CUT_MAX;
 static unsigned g_tris_min = SOLID_TRIS_MIN;
@@ -1893,7 +1894,9 @@ void scene_frame_time(float work_ms)
     /* down faster than up, and slowly enough that what leaves can still fade (24 a frame over the 7 frames of a fade) */
     if (work_ms > FRAME_SLOW_MS) g_solid_max = g_solid_max > SOLID_BATCH_MIN + 24u ? g_solid_max - 24u : SOLID_BATCH_MIN;
     else if (work_ms < FRAME_CALM_MS) g_solid_max = g_solid_max + 8u < SOLID_BATCH_MAX ? g_solid_max + 8u : SOLID_BATCH_MAX;
-    if (work_ms > g_slow_ms) {
+    if (!g_tri_cap_on) {
+        g_solid_tris_max = SOLID_TRIS_MAX;
+    } else if (work_ms > g_slow_ms) {
         /* Set from what was really queued, not from the old limit: the first slow frame already lands near the right size. */
         float cut = SOLID_SCALE_K * (work_ms - g_target_ms) / work_ms;
         cut = cut > g_cut_max ? g_cut_max : cut;
@@ -1905,7 +1908,7 @@ void scene_frame_time(float work_ms)
         g_solid_tris_max = g_solid_tris_max + SOLID_TRIS_UP < SOLID_TRIS_MAX ? g_solid_tris_max + SOLID_TRIS_UP : SOLID_TRIS_MAX;
     }
     /* props and layers only give up more once the solid surfaces are down towards their floor and the frame is still slow */
-    if (work_ms > g_slow_ms && (g_solid_max < SOLID_BATCH_MIN + 300u || g_solid_tris_max < 2u * g_tris_min)) g_pressure = g_pressure + 0.02f < 1.0f ? g_pressure + 0.02f : 1.0f;
+    if (work_ms > g_slow_ms && (g_solid_max < SOLID_BATCH_MIN + 300u || (g_tri_cap_on && g_solid_tris_max < 2u * g_tris_min))) g_pressure = g_pressure + 0.02f < 1.0f ? g_pressure + 0.02f : 1.0f;
     else if (work_ms < FRAME_CALM_MS) g_pressure = g_pressure - 0.01f > 0.0f ? g_pressure - 0.01f : 0.0f;
 }
 
@@ -1923,6 +1926,8 @@ void scene_set_tuning(int react, int cut, int floor_idx)
     g_cut_max = 0.1f * (float)cut;
     g_tris_min = floors[floor_idx];
 }
+
+void scene_set_tri_cap(int on) { g_tri_cap_on = on != 0; }
 
 void scene_set_pressure(int held) { g_press_force = held; }   /* -1 follows the frame time, 0 or 1 holds it */
 int scene_pressure_held(void) { return g_press_force; }
