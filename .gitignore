@@ -8,6 +8,7 @@
 *.iwi
 *.elf
 *.iso
+*.wbfs
 *.bin
 /cod4_install/
 # local logs, dumps and screenshots

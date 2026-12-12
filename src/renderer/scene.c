@@ -416,6 +416,23 @@ static CullRec *g_cull;
 #define FRAME_SLOW_MS 31.0f        /* of the 33.3 ms a frame has at 30 a second: above this the limit comes down ... */
 #define FRAME_CALM_MS 27.0f        /* ... and below this it goes back up */
 static unsigned g_solid_max = SOLID_BATCH_MAX;
+/* The same limit counted in triangles (the batch's own count, an upper bound: cluster culling sends fewer). A batch holds dozens
+ * of triangles, so a limit on batches alone stops at 900 batches however many triangles those are. This one follows the frame
+ * time the same way but can go much lower, and drops the farthest solid surfaces first (the draw order is nearest first). It is
+ * only a ceiling when the frame is slow: a calm frame lets it climb back to SOLID_TRIS_MAX, which no map reaches. */
+#define SOLID_TRIS_MAX 200000u
+#define SOLID_TRIS_MIN 10000u
+#define SOLID_TRIS_UP 300u         /* per calm frame */
+#define SOLID_SLOW_MS 29.0f        /* above this the triangle limit comes down: early enough to stay inside the 33.3 ms of a 30 Hz frame */
+#define SOLID_CALM_MS 25.0f        /* below this it climbs back */
+#define SOLID_TARGET_MS 27.0f      /* what a slow frame is brought down to */
+#define SOLID_SCALE_K 2.0f         /* the solid triangles are only part of the frame, so they are cut by this times the excess share */
+#define SOLID_CUT_MAX 0.5f         /* the largest cut of one update */
+static unsigned g_solid_tris_max = SOLID_TRIS_MAX;
+/* The values above as the player sets them (OPTIONS > PERFORMANCE, scene_set_tuning); these are the defaults. */
+static float g_slow_ms = SOLID_SLOW_MS, g_calm_ms = SOLID_CALM_MS, g_target_ms = SOLID_TARGET_MS, g_cut_max = SOLID_CUT_MAX;
+static unsigned g_tris_min = SOLID_TRIS_MIN;
+static unsigned g_last_solid_tris;   /* the solid triangles the last frame queued (batch counts, an upper bound) */
 static uint8_t *g_wfade;           /* per batch: high nibble the frame it was last in view (1..15, 0 never), low its visibility 0..15 */
 static unsigned g_wframe;
 static float (*g_csph)[4];   /* per cluster: bounding sphere */
@@ -1550,6 +1567,8 @@ static int cull_init(Arena *perm, const Rms *r)
     if (!g_cull || !g_csph || !g_wfade) { g_ncull = 0; return 0; }
     memset(g_wfade, 0, r->n_batches);
     g_solid_max = SOLID_BATCH_MAX;
+    g_solid_tris_max = SOLID_TRIS_MAX;
+    g_last_solid_tris = 0;
     for (uint32_t bi = 0; bi < g_ncull; bi++) {
         const RmsBatch *b = &r->batches[bi];
         const uint32_t mf = r->materials[b->material].flags;
@@ -1705,7 +1724,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
         /* Which batches of this class to draw. Opaque and cut-out: nearest-first by the cost-aware key. Blended: the same
          * choice, but then drawn in sort-key order so overlapping decals layer correctly. */
         static Vis sel[MAX_VIS];
-        unsigned nsel = 0, layer_tris = 0, solid = 0, fading = 0;
+        unsigned nsel = 0, layer_tris = 0, solid = 0, fading = 0, solid_tris = 0;
         const unsigned seen_last = g_wframe;
         if (cls == 0) g_wframe = g_wframe % 15u + 1u;
         for (unsigned vi = 0; vi < nvis; vi++) {
@@ -1713,7 +1732,8 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                 continue;
             if (cls == 0) {
                 const unsigned bi = vis[vi].batch, old = g_wfade[bi];
-                const int within = solid < g_solid_max;
+                const unsigned bt = r->batches[bi].n_indices / 3u;
+                const int within = solid < g_solid_max && solid_tris + bt <= g_solid_tris_max;
                 const int cover = !within && batch_covers_player(&v, &r->batches[bi]);
                 const int want = within || cover;
                 /* just come into view: shown as it should be at once, so that turning round does not fade everything in */
@@ -1721,7 +1741,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                 level = cover ? 15 : level + (want ? 2 : -2);
                 level = level < 0 ? 0 : (level > 15 ? 15 : level);
                 g_wfade[bi] = (uint8_t)((g_wframe << 4) | (unsigned)level);
-                if (within) solid++;
+                if (within) { solid++; solid_tris += bt; }
                 else if (cover) {}
                 else if (level == 0 || fading >= SOLID_FADING_MAX) {
                     st->w_tris_over_budget += r->batches[bi].n_indices / 3;
@@ -1734,6 +1754,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
             }
             sel[nsel++] = vis[vi];
         }
+        if (cls == 0) g_last_solid_tris = solid_tris;
         if (cls == 2) {   /* move the end of the layers slowly towards what the target allows */
             const float pr = press_now();
             const unsigned target = LAYER_TRIS_TARGET - (unsigned)(pr * (float)PRESS_LAYER_TRIS_DROP);
@@ -1850,6 +1871,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
 }
 
 unsigned scene_solid_limit(void) { return g_solid_max; }
+unsigned scene_solid_tri_limit(void) { return g_solid_tris_max; }
 
 void scene_set_bilinear(int on) { g_bilinear = on; }
 
@@ -1871,9 +1893,35 @@ void scene_frame_time(float work_ms)
     /* down faster than up, and slowly enough that what leaves can still fade (24 a frame over the 7 frames of a fade) */
     if (work_ms > FRAME_SLOW_MS) g_solid_max = g_solid_max > SOLID_BATCH_MIN + 24u ? g_solid_max - 24u : SOLID_BATCH_MIN;
     else if (work_ms < FRAME_CALM_MS) g_solid_max = g_solid_max + 8u < SOLID_BATCH_MAX ? g_solid_max + 8u : SOLID_BATCH_MAX;
+    if (work_ms > g_slow_ms) {
+        /* Set from what was really queued, not from the old limit: the first slow frame already lands near the right size. */
+        float cut = SOLID_SCALE_K * (work_ms - g_target_ms) / work_ms;
+        cut = cut > g_cut_max ? g_cut_max : cut;
+        const unsigned base = g_last_solid_tris && g_last_solid_tris < g_solid_tris_max ? g_last_solid_tris : g_solid_tris_max;
+        unsigned next = (unsigned)((float)base * (1.0f - cut));
+        if (next < g_tris_min) next = g_tris_min;
+        if (next < g_solid_tris_max) g_solid_tris_max = next;
+    } else if (work_ms < g_calm_ms) {
+        g_solid_tris_max = g_solid_tris_max + SOLID_TRIS_UP < SOLID_TRIS_MAX ? g_solid_tris_max + SOLID_TRIS_UP : SOLID_TRIS_MAX;
+    }
     /* props and layers only give up more once the solid surfaces are down towards their floor and the frame is still slow */
-    if (work_ms > FRAME_SLOW_MS && g_solid_max < SOLID_BATCH_MIN + 300u) g_pressure = g_pressure + 0.02f < 1.0f ? g_pressure + 0.02f : 1.0f;
+    if (work_ms > g_slow_ms && (g_solid_max < SOLID_BATCH_MIN + 300u || g_solid_tris_max < 2u * g_tris_min)) g_pressure = g_pressure + 0.02f < 1.0f ? g_pressure + 0.02f : 1.0f;
     else if (work_ms < FRAME_CALM_MS) g_pressure = g_pressure - 0.01f > 0.0f ? g_pressure - 0.01f : 0.0f;
+}
+
+/* react 0..10, cut 1..10, floor_idx 0..9 (the profile's perf_ values). 5, 5, 3 are the defaults above: react 5 = 29 ms, target 27,
+ * climbs back under 25; cut 5 = half; floor 10 000. react 0 acts only on a frame that has already missed its 33 ms. */
+void scene_set_tuning(int react, int cut, int floor_idx)
+{
+    static const unsigned floors[10] = { 4000, 6000, 8000, 10000, 14000, 18000, 24000, 32000, 44000, 60000 };
+    react = react < 0 ? 0 : react > 10 ? 10 : react;
+    cut = cut < 1 ? 1 : cut > 10 ? 10 : cut;
+    floor_idx = floor_idx < 0 ? 0 : floor_idx > 9 ? 9 : floor_idx;
+    g_slow_ms = 33.0f - 0.8f * (float)react;
+    g_target_ms = g_slow_ms - 2.0f;
+    g_calm_ms = g_slow_ms - 4.0f;
+    g_cut_max = 0.1f * (float)cut;
+    g_tris_min = floors[floor_idx];
 }
 
 void scene_set_pressure(int held) { g_press_force = held; }   /* -1 follows the frame time, 0 or 1 holds it */

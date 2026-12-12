@@ -143,6 +143,12 @@ const CARENTAN_TRI_AREA: f32 = 30.0;
 pub fn min_tri_area_for(map: &str) -> f32 {
     std::env::var("COD4PS2_MIN_TRI_AREA").ok().and_then(|v| v.parse().ok()).unwrap_or(if map == "mp_carentan" { CARENTAN_TRI_AREA } else { MIN_TRI_AREA })
 }
+/// World triangle budget (0 = none, the default). `--tri-budget N` or COD4PS2_TRI_BUDGET=N raises the minimum triangle area until
+/// about N world triangles remain. An experiment, not recommended: it removes the smallest triangles first, which are thin parts
+/// (wires, window frames, railings) rather than far geometry, and on the console it gave no frame rate gain (see OPTIMIZATION_REPORT).
+pub fn tri_budget_for(_map: &str) -> usize {
+    std::env::var("COD4PS2_TRI_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
 /// A batch never holds more vertices than this (indices are u16).
 pub const MAX_BATCH_VERTS: usize = 60000;
 /// Vertex tint of prop meshes (they have no baked light of their own).
@@ -460,7 +466,7 @@ fn lightmap_factor(top: &[u8], uv: [f32; 2]) -> Option<[f32; 3]> {
 
 /// `keep`: optional per-triangle mask indexed by global triangle number (surface.base_index / 3 + k); false = culled offline (vis.rs).
 /// `light`: optional baked occlusion factor per vertex (position, normal) -> [0, 1], multiplied into the vertex tint (vis::LightBaker).
-pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter, keep: Option<&[bool]>, light: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32>, use_lightmap: bool, props: &crate::props::Props, min_tri_area: f32, floors: &[[f32; 3]], smooth: bool) -> Stats {
+pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter, keep: Option<&[bool]>, light: Option<&dyn Fn([f32; 3], [f32; 3]) -> f32>, use_lightmap: bool, props: &crate::props::Props, min_tri_area: f32, floors: &[[f32; 3]], smooth: bool, tri_budget: usize) -> Stats {
     let mut light_cache: HashMap<([u32; 3], [u32; 3]), f32> = HashMap::new();
     let lm_tops: Vec<Option<Vec<u8>>> = (0..w.lightmaps.len()).map(|i| lightmap_top(w, i)).collect();
     let mut st = Stats::default();
@@ -511,6 +517,29 @@ pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter,
     }
 
     // min_tri_area (square units): above the default it drops small triangles, to fit very large maps in the client's memory.
+    // tri_budget (0 = off): raise min_tri_area until about that many world triangles remain, smallest triangles first. The
+    // count is taken before the hidden-surface and sky tests, so the finished pack holds somewhat fewer.
+    let min_tri_area = if tri_budget == 0 { min_tri_area } else {
+        let mut areas: Vec<f32> = Vec::new();
+        for s in w.dpvs.surfaces.iter() {
+            let idx = &w.indices[s.base_index as usize..s.base_index as usize + 3 * s.tri_count as usize];
+            for (k, t) in idx.chunks_exact(3).enumerate() {
+                if let Some(m) = keep { if !m.get(s.base_index as usize / 3 + k).copied().unwrap_or(true) { continue; } }
+                let v = [0, 1, 2].map(|j| vert(s.first_vertex as usize + t[j] as usize));
+                let a = cross_area(v[0].pos, v[1].pos, v[2].pos);
+                if a >= min_tri_area { areas.push(a); }
+            }
+        }
+        if areas.len() > tri_budget {
+            areas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let thr = areas[areas.len() - tri_budget];
+            println!("tri budget {tri_budget}: {} candidate triangles, minimum area raised {min_tri_area} -> {thr:.2}", areas.len());
+            thr.max(min_tri_area)
+        } else {
+            println!("tri budget {tri_budget}: {} candidate triangles already within it", areas.len());
+            min_tri_area
+        }
+    };
     let mut batches: BTreeMap<(usize, [i32; 3], u32), Batch> = BTreeMap::new();
     // The solid surfaces that will be drawn, for finding what they hide. In the pack's winding the cross product points
     // into a surface; after the normalisation below it agrees with the vertex normals, so those point inwards too.
@@ -1032,7 +1061,7 @@ mod tests {
         let w = world.unwrap();
         let vfs = assets::vfs::Vfs::open_stock(&root, 0).unwrap();
         let mut pack = PakWriter::new();
-        let st = build(&w, Some(&vfs), &mut pack, None, None, false, &Default::default(), MIN_TRI_AREA, &[], false);
+        let st = build(&w, Some(&vfs), &mut pack, None, None, false, &Default::default(), MIN_TRI_AREA, &[], false, 0);
         let bytes = pack.finish();
         let rep = validate(&PakReader::open(&bytes).unwrap()).unwrap();
         assert_eq!(st.tris_in + st.tris_two_sided, st.tris_out + st.tris_sky + st.tris_degenerate + st.tris_tiny + st.tris_duplicate + st.tris_behind);
@@ -1042,7 +1071,7 @@ mod tests {
         assert!(st.max_quant_err < 0.25, "position quantisation error {}", st.max_quant_err);
         assert!(st.max_uv_err_texels < 1.0, "uv quantisation error {} texels", st.max_uv_err_texels);
         let mut pack2 = PakWriter::new();
-        build(&w, Some(&vfs), &mut pack2, None, None, false, &Default::default(), MIN_TRI_AREA, &[], false);
+        build(&w, Some(&vfs), &mut pack2, None, None, false, &Default::default(), MIN_TRI_AREA, &[], false, 0);
         assert_eq!(bytes, pack2.finish(), "export is not deterministic");
     }
 }

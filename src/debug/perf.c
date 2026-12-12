@@ -44,7 +44,7 @@ void perf_frame_end(void)
 static int g_opt_body, g_opt_clip, g_opt_cull, g_opt_stag, g_opt_far, g_opt_tight;
 void perf_set_options(int body_vu0, int clip_vu0, int cluster_cull, int trace_stagger, int mid_body, int tight) { g_opt_far = mid_body; g_opt_tight = tight; g_opt_body = body_vu0; g_opt_clip = clip_vu0; g_opt_cull = cluster_cull; g_opt_stag = trace_stagger; }
 
-void perf_draw(GSGLOBAL *gs, int no_pixels, unsigned batches, unsigned tris, unsigned limit, unsigned left)
+void perf_draw(GSGLOBAL *gs, int no_pixels, unsigned batches, unsigned tris, unsigned limit, unsigned tri_limit, unsigned left)
 {
     const float *m = g_shown;
     float other = m[PERF_WORLD] - (m[PERF_CULL] + m[PERF_CHAIN] + m[PERF_CLIP] + m[PERF_PROPS] + m[PERF_WAIT_DMA] + m[PERF_WAIT_VU] + m[PERF_FLUSH] + m[PERF_IN_WAIT]);
@@ -60,7 +60,7 @@ void perf_draw(GSGLOBAL *gs, int no_pixels, unsigned batches, unsigned tris, uns
     snprintf(l[6].text, sizeof l[6].text, "TRACE %.1f(%.1f) PLYR %.1f GUN %.1f", (double)m[PERF_TRACE], (double)m[PERF_IN_WAIT], (double)m[PERF_PLAYERS],
              (double)m[PERF_GUN]);
     snprintf(l[7].text, sizeof l[7].text, "HUD %.1f SEND %.1f VSYNC %.1f", (double)m[PERF_HUD], (double)m[PERF_GS_SEND], (double)m[PERF_VSYNC]);
-    snprintf(l[8].text, sizeof l[8].text, "B %u T %u LIM %u LEFT %u", batches, tris, limit, left);
+    snprintf(l[8].text, sizeof l[8].text, "B %u T %u LIM %u/%uK LEFT %u", batches, tris, limit, tri_limit / 1000u, left);
     {
         const float per_ms = (float)EE_HZ / 1000.0f;   /* the counts went in as cycles */
         const float nt = m[PERF_NTRACE] * per_ms, ns = m[PERF_NSEEK] * per_ms;

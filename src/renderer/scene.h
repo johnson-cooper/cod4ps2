@@ -60,6 +60,8 @@ void scene_set_pipe(int on);
 void scene_set_clip_vu0(int on);   /* the clip path's camera transform on VU0 (cod4ps2/clip.txt starting with 1) */
 /* Feet positions (CoD4 units) of the players in view, before scene_draw: what stands in front of them is not dropped. */
 void scene_watch_players(const float (*feet)[3], const uint8_t *lying, unsigned n);
+void scene_set_tuning(int react, int cut, int floor_idx);   /* the PERFORMANCE sliders (see scene.c) */
+unsigned scene_solid_tri_limit(void);   /* the same in triangles (frame-time driven, drops the farthest first) */
 unsigned scene_solid_limit(void);   /* the number of solid batches a view may draw just now */
 /* The camera's basis and projection, for other things drawn into the world after scene_draw. */
 typedef struct {

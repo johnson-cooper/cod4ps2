@@ -616,7 +616,7 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
     let light_fn = baker.as_ref().map(|b| move |p: [f32; 3], n: [f32; 3]| b.factor(p, n));
     // Precalculated occlusion needs to know where players can stand (--no-occlusion writes none; it takes the longest).
     let floors = if args.iter().any(|a| a == "--no-occlusion") { Vec::new() } else { playable_floors(args)? };
-    let st = render::build(&w, Some(&vfs), &mut pack, keep.as_deref(), light_fn.as_ref().map(|f| f as &dyn Fn([f32; 3], [f32; 3]) -> f32), args.iter().any(|a| a == "--lightmap"), &props, render::min_tri_area_for(&map), &floors, !args.iter().any(|a| a == "--no-smooth-light"));
+    let st = render::build(&w, Some(&vfs), &mut pack, keep.as_deref(), light_fn.as_ref().map(|f| f as &dyn Fn([f32; 3], [f32; 3]) -> f32), args.iter().any(|a| a == "--lightmap"), &props, render::min_tri_area_for(&map), &floors, !args.iter().any(|a| a == "--no-smooth-light"), arg(args, "--tri-budget").and_then(|v| v.parse().ok()).unwrap_or_else(|| render::tri_budget_for(&map)));
     println!("build incl. light bake: {:.1} s", t_bake.elapsed().as_secs_f32());
     let bytes = pack.finish();
     if let Some(dir) = out.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }

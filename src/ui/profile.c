@@ -132,6 +132,10 @@ void profile_defaults(Profile *p)
     p->auto_detail = 1;
     p->view_motion = 1;
     p->vu1_program = 2;
+    p->perf_react = 5;
+    p->perf_cut = 5;
+    p->perf_floor = 3;
+    p->perf_bodies = 0;
     p->class_choice = 5;
     profile_set_name(p, "CoD4PS2");
     for (int c = 0; c < PROFILE_CLASSES; c++) {
@@ -164,6 +168,10 @@ static const struct { const char *name; size_t at; int lo, hi; } OPTIONS[] = {
     { "half_checks", offsetof(Profile, half_checks), 0, 1 },
     { "view_motion", offsetof(Profile, view_motion), 0, 1 },
     { "vu1_program", offsetof(Profile, vu1_program), 0, 2 },
+    { "perf_react", offsetof(Profile, perf_react), 0, 10 },
+    { "perf_cut", offsetof(Profile, perf_cut), 1, 10 },
+    { "perf_floor", offsetof(Profile, perf_floor), 0, 9 },
+    { "perf_bodies", offsetof(Profile, perf_bodies), 0, 3 },
 };
 #define N_OPTIONS (sizeof OPTIONS / sizeof OPTIONS[0])
 

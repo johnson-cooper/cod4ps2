@@ -48,6 +48,11 @@ typedef struct {
     int auto_detail;        /* 1 props and decals give up some detail while the frame is slow; 0 they never do */
     int view_motion;        /* 1 the scope sways (L3 holds the breath) and the view bobs as in the original; 0 the view stays still */
     int vu1_program;        /* the world's VU1 program: 0 original strip program, 1 pipelined (revision 1), 2 pipelined (revision 2, default) */
+    /* performance sliders (OPTIONS > PERFORMANCE), saved; the defaults are the tested behaviour */
+    int perf_react;         /* 0..10 how early the world gives up detail: 0 only once a frame misses 33 ms, 5 at 29 ms, 10 at 25 ms */
+    int perf_cut;           /* 1..10 how much one update may cut, in tenths (5 = half) */
+    int perf_floor;         /* 0..9 index of the fewest solid world triangles it may fall to (10 000 at 3) */
+    int perf_bodies;        /* 0..3 bodies with no dropped weapon beside them: hidden after 1.5 s, 3 s, 6 s, or never */
     int half_checks;        /* 1 players hidden behind walls are looked for every other frame (one may show 33 ms late) */
     int class_choice;    /* 0..4 a custom class, 5..9 a stock default class */
     char name[PROFILE_NAME_MAX + 1];

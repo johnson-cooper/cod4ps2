@@ -15,7 +15,7 @@
 #include "ui/classmenu.h"
 #include "ui/progress.h"
 
-enum { S_CLOSED = 0, S_MAIN, S_PAUSE, S_SERVERS, S_CHOOSE, S_TEAM, S_CLASSES, S_EDIT, S_PICK, S_BARRACKS, S_CONTROLS, S_OPTIONS, S_NAME, S_ADDRESS, S_JOIN, S_BUTTONS, S_COUNT };
+enum { S_CLOSED = 0, S_MAIN, S_PAUSE, S_SERVERS, S_CHOOSE, S_TEAM, S_CLASSES, S_EDIT, S_PICK, S_BARRACKS, S_CONTROLS, S_OPTIONS, S_NAME, S_ADDRESS, S_JOIN, S_BUTTONS, S_PERF, S_COUNT };
 
 #define MAX_ITEMS 64
 #define ROWS 14           /* server rows on screen */
@@ -222,7 +222,8 @@ int menu_take_dirty(void)
     return d;
 }
 
-enum { OPT_VOLUME = 0, OPT_OVERLAY, OPT_FILTER, OPT_PLAYERS, OPT_DETAIL, OPT_CHECKS, OPT_VU1, OPT_MOTION, OPT_UNLOCK, OPT_NAME, OPT_COUNT };
+enum { OPT_VOLUME = 0, OPT_OVERLAY, OPT_FILTER, OPT_PLAYERS, OPT_DETAIL, OPT_CHECKS, OPT_VU1, OPT_MOTION, OPT_UNLOCK, OPT_PERF, OPT_NAME, OPT_COUNT };
+enum { PF_REACT = 0, PF_CUT, PF_FLOOR, PF_BODIES, PF_RESET, PF_COUNT };
 enum { CTL_SENS_H = 0, CTL_SENS_V, CTL_SENS_ADS, CTL_INVERT, CTL_CURVE, CTL_DZ_MOVE, CTL_DZ_LOOK, CTL_STICKS, CTL_BUTTONS,
        CTL_AIM, CTL_SPRINT, CTL_VIBRATION, CTL_SHOW, CTL_RESET, CTL_COUNT };
 static const char *const CURVE_NAMES[CURVE_COUNT] = { "LINEAR", "SMOOTH", "PRECISE" };
@@ -240,6 +241,7 @@ static int item_count(int screen)
     case S_PICK: return g_picks;
     case S_OPTIONS: return OPT_COUNT;
     case S_CONTROLS: return CTL_COUNT;
+    case S_PERF: return PF_COUNT;
     case S_SERVERS: return (int)browser_count();
     default: return 0;
     }
@@ -339,6 +341,19 @@ static void option_step(int row, int step)
     g_dirty = 1;
 }
 
+static void perf_step(int row, int step)
+{
+    Profile *p = g_pf;
+    switch (row) {
+    case PF_REACT: p->perf_react = bounded(p->perf_react + step, 0, 10); break;
+    case PF_CUT: p->perf_cut = bounded(p->perf_cut + step, 1, 10); break;
+    case PF_FLOOR: p->perf_floor = bounded(p->perf_floor + step, 0, 9); break;
+    case PF_BODIES: p->perf_bodies = cycled(p->perf_bodies, step ? step : 1, 4); break;
+    default: return;
+    }
+    g_dirty = 1;
+}
+
 static void control_step(int row, int step)
 {
     Profile *p = g_pf;
@@ -392,6 +407,7 @@ MenuResult menu_input(const PadState *pad, int net_ready)
     if (p & (PB_UP | PB_DOWN)) g_note[0] = 0;
     if (s == S_OPTIONS && step) option_step(*cur, step);
     if (s == S_CONTROLS && step) control_step(*cur, step);
+    if (s == S_PERF && step) perf_step(*cur, step);
     if (s == S_SERVERS) {
         if (p & (PB_UP | PB_DOWN | PB_LEFT | PB_RIGHT | PB_SQUARE)) g_forget = -1;
         if (p & PB_SQUARE) {
@@ -434,13 +450,20 @@ MenuResult menu_input(const PadState *pad, int net_ready)
             go(S_EDIT);
             break;
         case S_OPTIONS:
-            if (*cur == OPT_NAME) { snprintf(g_name, sizeof g_name, "%s", g_pf->name); g_cursor[S_NAME] = 0; go(S_NAME); }
+            if (*cur == OPT_PERF) { g_cursor[S_PERF] = 0; go(S_PERF); }
+            else if (*cur == OPT_NAME) { snprintf(g_name, sizeof g_name, "%s", g_pf->name); g_cursor[S_NAME] = 0; go(S_NAME); }
             else option_step(*cur, 1);
             break;
         case S_CONTROLS:
             if (*cur == CTL_SHOW) go(S_BUTTONS);
             else if (*cur == CTL_RESET) { profile_default_controls(g_pf); g_dirty = 1; snprintf(g_note, sizeof g_note, "CONTROLS ARE BACK TO DEFAULT"); }
             else control_step(*cur, 1);
+            break;
+        case S_PERF:
+            if (*cur == PF_RESET) {
+                g_pf->perf_react = 5; g_pf->perf_cut = 5; g_pf->perf_floor = 3; g_pf->perf_bodies = 0;
+                g_dirty = 1; snprintf(g_note, sizeof g_note, "PERFORMANCE IS BACK TO DEFAULT");
+            } else perf_step(*cur, 1);
             break;
         case S_SERVERS:
             if (*cur < n) { r.action = MENU_CONNECT; r.to = browser_entry((unsigned)*cur)->addr; menu_open_join(); }
@@ -452,6 +475,7 @@ MenuResult menu_input(const PadState *pad, int net_ready)
         if (g_screen == S_PICK) go(S_EDIT);
         else if (g_screen == S_EDIT) go(S_CLASSES);
         else if (g_screen == S_BUTTONS) go(S_CONTROLS);
+        else if (g_screen == S_PERF) go(S_OPTIONS);
         else if (g_screen == S_PAUSE) menu_close();
         else if (g_screen != S_MAIN) go(g_root);
     }
@@ -492,7 +516,7 @@ void menu_draw(GSGLOBAL *gs)
     const int s = g_screen;
     const int cur = g_cursor[s];
     fx_wash(gs, 8, 10, 6, s == S_PAUSE || g_root == S_PAUSE ? 78 : 96);
-    static const char *const titles[] = { "", "CALL OF DUTY 4", "PAUSED", "FIND GAME", "CHOOSE CLASS", "CHANGE TEAM", "CREATE A CLASS", "EDIT CLASS", "", "BARRACKS", "CONTROLS", "OPTIONS", "PLAYER NAME", "CONNECT TO IP", "JOINING SERVER", "BUTTONS" };
+    static const char *const titles[] = { "", "CALL OF DUTY 4", "PAUSED", "FIND GAME", "CHOOSE CLASS", "CHANGE TEAM", "CREATE A CLASS", "EDIT CLASS", "", "BARRACKS", "CONTROLS", "OPTIONS", "PLAYER NAME", "CONNECT TO IP", "JOINING SERVER", "BUTTONS", "PERFORMANCE" };
     if (s != S_CHOOSE && s != S_CLASSES && s != S_EDIT && s != S_PICK && s != S_BARRACKS) text(32, 28, 3, WHITE, titles[s]);   /* those draw their own */
     if (s == S_MAIN) text(34, 56, 1, GREEN, "MODERN WARFARE  -  PS2");
     const char *help = "X SELECT   O BACK";
@@ -586,15 +610,57 @@ void menu_draw(GSGLOBAL *gs)
         }
         snprintf(rows[OPT_MOTION], sizeof rows[0], "RECOIL VIEW KICK  %s", g_pf->view_motion ? "ORIGINAL" : "OFF");
         snprintf(rows[OPT_UNLOCK], sizeof rows[0], "UNLOCK ALL         %s", g_pf->unlock_all ? "ON" : "OFF");
+        snprintf(rows[OPT_PERF], sizeof rows[0], "PERFORMANCE        >");
         snprintf(rows[OPT_NAME], sizeof rows[0], "PLAYER NAME        %s", g_pf->name);
         for (int i = 0; i < OPT_COUNT; i++) text(40, 100 + i * 28, i == OPT_NAME ? 1 : 2, i == cur ? GOLD : WHITE, rows[i]);
         help = cur == OPT_NAME ? "X EDIT NAME   O BACK"
+             : cur == OPT_PERF ? "X OPEN: FRAME RATE OR DETAIL"
              : cur == OPT_PLAYERS ? "BALANCED: LIGHTER BODIES 3-7 M AWAY"
              : cur == OPT_DETAIL ? "AUTO: FEWER PROPS AND DECALS WHEN SLOW"
              : cur == OPT_CHECKS ? "HALF: HIDDEN PLAYERS EVERY OTHER FRAME"
              : cur == OPT_VU1 ? "HOW THE WORLD IS DRAWN: ORIGINAL, PIPE 1, PIPE 2 (DEFAULT)"
              : cur == OPT_MOTION ? "ORIGINAL: THE VIEW KICKS WITH EACH SHOT. OFF: IT STAYS STILL"
              : "LEFT/RIGHT CHANGE   O BACK";
+        break;
+    }
+    case S_PERF: {
+        const Profile *p = g_pf;
+        static const unsigned floors[10] = { 4, 6, 8, 10, 14, 18, 24, 32, 44, 60 };
+        static const char *const bodies[4] = { "HIDE AFTER 1.5 S", "HIDE AFTER 3 S", "HIDE AFTER 6 S", "NEVER HIDE" };
+        char bar[24];
+        int y = 70;
+        text(40, y, 1, GREEN, "A SLOW FRAME DRAWS LESS FAR WORLD.");
+        text(40, y + 14, 1, GREEN, "DEFAULTS ARE THE TESTED VALUES.");
+        y += 44;
+        {
+            const int v = p->perf_react;
+            for (int i = 0; i < 10; i++) bar[i] = i < v ? '=' : '-';
+            bar[10] = 0;
+            snprintf(line, sizeof line, "FRAME RATE PRIORITY   [%s] %d", bar, v);
+            text(40, y, 1, cur == PF_REACT ? GOLD : WHITE, line);
+        }
+        {
+            const int v = p->perf_cut;
+            for (int i = 0; i < 10; i++) bar[i] = i < v ? '=' : '-';
+            bar[10] = 0;
+            snprintf(line, sizeof line, "HOW HARD IT CUTS      [%s] %d", bar, v);
+            text(40, y + 26, 1, cur == PF_CUT ? GOLD : WHITE, line);
+        }
+        {
+            const int v = p->perf_floor;
+            for (int i = 0; i < 10; i++) bar[i] = i <= v ? '=' : '-';
+            bar[10] = 0;
+            snprintf(line, sizeof line, "LEAST WORLD DETAIL    [%s] %uK", bar, floors[v]);
+            text(40, y + 52, 1, cur == PF_FLOOR ? GOLD : WHITE, line);
+        }
+        snprintf(line, sizeof line, "BODIES WITHOUT A GUN   %s", bodies[p->perf_bodies & 3]);
+        text(40, y + 78, 1, cur == PF_BODIES ? GOLD : WHITE, line);
+        text(40, y + 104, 1, cur == PF_RESET ? GOLD : WHITE, "RESET TO DEFAULTS");
+        help = cur == PF_REACT ? "HIGHER: STEADIER FPS. LOWER: MORE DETAIL"
+             : cur == PF_CUT ? "HIGHER: DROPS MORE DETAIL AT ONCE"
+             : cur == PF_FLOOR ? "FEWEST WORLD TRIANGLES. HIGHER: PRETTIER"
+             : cur == PF_BODIES ? "A BODY WITH A DROPPED GUN IS KEPT"
+             : "X SELECT   O BACK";
         break;
     }
     case S_NAME: {

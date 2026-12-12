@@ -598,6 +598,7 @@ static void hits_draw(GSGLOBAL *gs, const Session *s, float view_yaw, uint32_t n
     gs->PrimAlphaEnable = GS_SETTING_OFF;
 }
 
+#define CORPSE_GUN_RANGE 150.0f      /* a dropped weapon this close (world units) keeps its body drawn */
 int main(int argc, char **argv)
 {
     printf("COD4PS2 %s boot (built %s %s)\n", COD4PS2_VERSION, __DATE__, __TIME__);
@@ -1328,6 +1329,7 @@ int main(int argc, char **argv)
         scene_set_pipe(g_profile.vu1_program);
         players_set_mid(!g_profile.players_detailed);
         scene_set_pressure(g_profile.auto_detail ? -1 : 0);
+        scene_set_tuning(g_profile.perf_react, g_profile.perf_cut, g_profile.perf_floor);
         g_trace_stagger = g_profile.half_checks;
         scene_set_fixes(g_profile.fix_setup, g_profile.fix_overlap, g_profile.fix_clip, g_profile.fix_vu1, g_profile.fix_lists, g_profile.fix_sort);
         scene_set_fov(g_aim_fov);   /* aiming down sights narrows the view */
@@ -1382,6 +1384,19 @@ int main(int argc, char **argv)
                     if (seen[k] + 1u != frame_no) died[k] = net_ms;
                     seen[k] = frame_no;
                     pp->fall = (float)(net_ms - died[k]) * (1.0f / 600.0f);
+                    /* A body with no dropped weapon beside it (item entities are type 3) is not worth its drawing time once it has
+                     * finished falling: many bodies in view cost frame rate. Client side only; the server still has it. */
+                    static const uint32_t grace_ms[4] = { 1500u, 3000u, 6000u, 0xFFFFFFFFu };   /* OPTIONS > PERFORMANCE > BODIES WITHOUT A GUN */
+                    if (net_ms - died[k] > grace_ms[g_profile.perf_bodies & 3]) {
+                        int gun = 0;
+                        for (uint32_t j = 0; j < sess.n_ents && !gun; j++) {
+                            const struct SessEnt *it = &sess.ents[j];
+                            if (it->etype != 3) continue;
+                            const float ix = it->origin[0] - e->origin[0], iy = it->origin[1] - e->origin[1], iz = it->origin[2] - e->origin[2];
+                            gun = ix * ix + iy * iy + iz * iz < CORPSE_GUN_RANGE * CORPSE_GUN_RANGE;
+                        }
+                        if (!gun) continue;
+                    }
                 }
                 {   /* one walk cycle per stride, backwards when moving away from the way the body faces */
                     const float ahead = e->velocity[0] * cosf(pp->yaw * 0.017453292f) + e->velocity[1] * sinf(pp->yaw * 0.017453292f);
@@ -1879,7 +1894,7 @@ int main(int argc, char **argv)
         }
 #ifndef COD4PS2_NO_OVERLAY
         if (show_overlay >= 2 && !(pad.down & PB_SELECT) && !menu_active()) {
-            perf_draw(gs, show_overlay == 3, ss.w_vu_batches, ss.w_vu_tris, scene_solid_limit(), ss.w_tris_over_budget);
+            perf_draw(gs, show_overlay == 3, ss.w_vu_batches, ss.w_vu_tris, scene_solid_limit(), scene_solid_tri_limit(), ss.w_tris_over_budget);
         }
         if (show_overlay == 1 && !(pad.down & PB_SELECT) && !menu_active()) {
             /* The numbers are latched ~4 times a second: values rewritten every frame read as a flickering panel. */
@@ -1916,9 +1931,9 @@ int main(int argc, char **argv)
         }
 
         if ((os.frame % 300) == 0)
-            printf("frame %lu fps %.1f avg %.1f ms max %.1f ms tris %u arena %u/%u KiB\n",
+            printf("frame %lu fps %.1f avg %.1f ms max %.1f ms tris %u arena %u/%u KiB solid cap %u batches %u tris\n",
                    (unsigned long)os.frame, os.fps, os.ms_avg, os.ms_max, os.draw_tris,
-                   (unsigned)(mem_arena_peak_total() / 1024), (unsigned)(mem_arena_total() / 1024));
+                   (unsigned)(mem_arena_peak_total() / 1024), (unsigned)(mem_arena_total() / 1024), scene_solid_limit(), scene_solid_tri_limit());
     }
     return 0;
 }

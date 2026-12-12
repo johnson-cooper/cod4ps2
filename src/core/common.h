@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define COD4PS2_VERSION "0.0.11"
+#define COD4PS2_VERSION "0.0.12"
 #define EE_HZ 294912000u
 #define KIB(n) ((size_t)(n) * 1024u)
 #define MIB(n) ((size_t)(n) * 1024u * 1024u)
