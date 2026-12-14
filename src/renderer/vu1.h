@@ -12,6 +12,7 @@
 #define VIF_STCYCL(cl, wl) ((0x01u << 24) | ((uint32_t)(wl) << 8) | (uint32_t)(cl))
 #define VIF_BASE(v) ((0x03u << 24) | (uint32_t)(v))
 #define VIF_OFFSET(v) ((0x02u << 24) | (uint32_t)(v))
+#define VIF_ITOP(n) ((0x04u << 24) | (uint32_t)(n))
 #define VIF_FLUSHE (0x10u << 24)
 #define VIF_FLUSH (0x11u << 24)
 #define VIF_MSCAL(addr) ((0x14u << 24) | (uint32_t)(addr))
@@ -38,6 +39,9 @@ typedef struct __attribute__((aligned(16))) {
 #define DMA_ID_END 7u
 #define DMATAG(qwc, id, addr) ((uint64_t)(qwc) | ((uint64_t)(id) << 28) | ((uint64_t)((uint32_t)(addr) & 0x0FFFFFFFu) << 32))
 
+/* Chain entries that load a microprogram at micro memory address 0: one MPG per 256 instruction pairs. Needs an even n_instr and
+ * 16-byte aligned code; writes (n_instr + 255) / 256 entries to out and returns that number. */
+unsigned vu1_mpg_tags(DmaTag *out, const uint32_t *code, unsigned n_instr);
 int vu1_init(void);                          /* resets VIF1 and the DMA channel; returns 1 on success */
 void vu1_flush_cache(void);                  /* writes back the data cache before DMA reads main memory */
 int vu1_send(const DmaTag *chain, unsigned n_tags);   /* sends a chain on VIF1 (tag transfer on) and waits until VU1 and the GIF are idle */
@@ -46,6 +50,7 @@ int vu1_send(const DmaTag *chain, unsigned n_tags);   /* sends a chain on VIF1 (
 void vu1_kick(const DmaTag *chain);
 int vu1_wait(int perf_slot);   /* for the chain in flight, if any; the idle time is counted under perf_slot. 0 = it timed out */
 int vu1_busy(void);            /* a chain was kicked and has not been waited for */
+int vu1_idle(void);            /* without waiting: 1 when no chain is in flight or the last one has finished */
 /* While vu1_send waits it calls `fn` again and again; each call does one short piece of work and returns 1, or 0 when there is
  * none. The work must not touch anything the chain reads. NULL turns it off. */
 void vu1_set_idle_work(int (*fn)(void));

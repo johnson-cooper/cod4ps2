@@ -62,7 +62,7 @@ void gfx_begin_frame(GSGLOBAL *gs, uint64_t clear_rgba)
     gsKit_set_test(gs, 0);
 }
 
-void gfx_end_frame(GSGLOBAL *gs, int hold_30hz)
+uint32_t gfx_end_frame(GSGLOBAL *gs, int hold_30hz)
 {
     /* 30 Hz means flipping no sooner than the second vertical sync after the last flip. gsKit_sync_flip itself waits for
      * the next sync, so an extra wait is only needed when the frame was finished before the first one went by. (Waiting
@@ -74,11 +74,16 @@ void gfx_end_frame(GSGLOBAL *gs, int hold_30hz)
     gsKit_queue_exec(gs);
     const uint32_t t1 = ee_cycles();
     perf_add(PERF_GS_SEND, t1 - t0);
-    if (hold_30hz && ee_cycles() - flipped_at < field - field / 32u)
+    if (hold_30hz && ee_cycles() - flipped_at < field - field / 32u) {
         gsKit_vsync_wait();
+#ifdef COD4PS2_DEV
+        perf_add(PERF_EXTRA_SYNC, 1);
+#endif
+    }
     gsKit_sync_flip(gs);
     flipped_at = ee_cycles();
     perf_add(PERF_VSYNC, flipped_at - t1);
+    return flipped_at;
 }
 
 unsigned gfx_vram_used(const GSGLOBAL *gs) { return gs->CurrentPointer; }

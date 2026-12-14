@@ -21,10 +21,14 @@ enum {
     PERF_VSYNC,       /* waiting for the screen */
     PERF_FRAME,
     PERF_CLIP_X, PERF_CLIP_T,   /* the two parts of PERF_CLIP: camera transform of the straddling batches, and their triangles */
-    PERF_XV, PERF_XVIOL, PERF_XTRI,   /* counts too: vertices transformed for the clip path, those the VU1 would reject, triangles clipped */
+    PERF_XV, PERF_XVIOL, PERF_XTRI,
+    PERF_XV_LIST, PERF_XV_FULL,   /* counts: of PERF_XV, world vertices from cluster lists and from whole world batches */   /* counts too: vertices transformed for the clip path, those the VU1 would reject, triangles clipped */
     PERF_NTRACE, PERF_NSEEK,
     PERF_PL_V, PERF_PL_T, PERF_PL_NV, PERF_PL_NT,   /* player bodies: vertex transform and triangle loop plus send (cycles), vertices transformed, triangles tested (counts) */
     PERF_CN0, PERF_CN1, PERF_CN2, PERF_CN3,   /* counts: tree nodes, brush-list nodes, brushes and terrain trees visited by the hidden-player traces */    /* not times: line traces and players tested, in "cycles" so that the per-frame average is the count / EE_HZ * 1000 */
+#ifdef COD4PS2_DEV
+    PERF_RECEIVE, PERF_PREDICT, PERF_SIM, PERF_SORT, PERF_EXTRA_SYNC,
+#endif
     PERF_N
 };
 

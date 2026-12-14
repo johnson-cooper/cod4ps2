@@ -112,7 +112,7 @@ int main(void)
             Profile c, d;
             char kept2[6144];
             profile_defaults(&c);
-            CHECK(c.players_detailed == 0 && c.auto_detail == 1 && c.half_checks == 0 && c.vu1_program == 2);
+            CHECK(c.players_detailed == 0 && c.auto_detail == 1 && c.half_checks == 0 && c.vu1_program == COD4PS2_VU1_DEFAULT);
             c.players_detailed = 1; c.auto_detail = 0; c.half_checks = 1; c.vu1_program = 1;
             const size_t len3 = profile_write(&c, kept2, sizeof kept2);
             profile_defaults(&d);
@@ -120,7 +120,7 @@ int main(void)
             CHECK(d.players_detailed == 1 && d.auto_detail == 0 && d.half_checks == 1 && d.vu1_program == 1);
             profile_defaults(&d);
             profile_parse(&d, "auto_detail 7\nvu1_program 9\n", 28);
-            CHECK(d.auto_detail == 1 && d.vu1_program == 2);
+            CHECK(d.auto_detail == 1 && d.vu1_program == COD4PS2_VU1_DEFAULT);
         }
 
         float sx, sy;

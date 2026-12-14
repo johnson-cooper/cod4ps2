@@ -117,6 +117,16 @@ int vu1_wait(int perf_slot)
     return ok;
 }
 
+int vu1_idle(void)
+{
+    if (!g_busy) return 1;
+    if ((REG32(D1_CHCR) & 0x100u) || ((REG32(VIF1_STAT) >> 24) & 0x1Fu) || (vpu_stat() & 0x100u) || (REG32(VIF1_STAT) & 0x3u) ||
+        ((REG32(GIF_STAT_ADDR) >> 10) & 0x3u))
+        return 0;   /* the same five conditions as wait_idle */
+    g_busy = 0;
+    return 1;
+}
+
 void vu1_kick(const DmaTag *chain)
 {
     vu1_wait(PERF_WAIT_VU);
@@ -135,6 +145,21 @@ void vu1_kick(const DmaTag *chain)
     REG32(D1_CHCR) = 0x145;   /* from memory, source chain, TTE (tags carry VIFcodes), STR */
     __asm__ volatile("sync.l" ::: "memory");
     g_busy = 1;
+#ifdef COD4PS2_VU_SERIAL
+    vu1_wait(PERF_WAIT_VU);   /* measurement only: nothing overlaps the chain, so the wait stages add up to VIF1 + VU1 + GIF time */
+#endif
+}
+
+unsigned vu1_mpg_tags(DmaTag *out, const uint32_t *code, unsigned n_instr)
+{
+    unsigned n = 0;
+    for (unsigned at = 0; at < n_instr; at += 256u, n++) {
+        const unsigned left = n_instr - at < 256u ? n_instr - at : 256u;   /* NUM 0 means 256 */
+        out[n].tag = DMATAG((left + 1u) / 2u, DMA_ID_REF, code + 2u * at);
+        out[n].vif[0] = VIF_NOP;
+        out[n].vif[1] = VIF_MPG(left & 0xFFu, at);
+    }
+    return n;
 }
 
 int vu1_send(const DmaTag *chain, unsigned n_tags)

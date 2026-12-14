@@ -1,5 +1,35 @@
 # Memory budget
 
+## World chain buffer, 2026-12-13
+
+`TAG_CAP` went from 16,000 to 32,000 DMA tags (16 bytes each): 500 KiB in the map arena, 250 KiB more than before. A heavy view writes about 20,000 tags a frame (peak 22,074 on a Countdown turn), so the old buffer made the EE wait for VU1 in the middle of the frame. Map arena used after the world on all 20 maps before the change, of 20,864 KiB (PCSX2): Convoy 18,462, Carentan 18,413, Strike 18,327, Overgrown 17,474, Countdown 17,342, Citystreets 17,238; the rest 16,240 or less. The tightest map keeps about 2,150 KiB free after the increase, so the size is fixed rather than taken from the free space. Development captures allocate from the same remainder.
+
+Rechecked on the merged build (PCSX2, developer ELF, all 20 maps): no failed map or permanent allocations. Map arena after the world: Convoy 18,712, Carentan 18,663, Strike 18,577, Overgrown 17,724, Countdown 17,592 of 20,864 KiB, so 2,152 KiB free on the tightest. Permanent arena: Carentan 3,331 of 3,584 KiB is the highest (253 KiB free). The release ELFs booted with 4,256 KiB of heap headroom left above the arenas (3,584 required).
+
+## Capture storage and pacing, 2026-12-13
+
+The release adds one unsigned pending counter to FramePace (24 to 28 bytes on EE, before compiler optimization). Its calm counter measures consecutive on-time flips while unheld and unpadded recovery work while held. No new release allocation, DMA buffer or VRAM reservation.
+
+Development only, in addition to FrameStats, bench_init reserves 60 bytes per measured frame from ARENA_MAP for bench.trace. Record and replay also allocate 700 bytes per warm-up and measured frame. With 120 + 1,200 frames this adds 72,000 + 924,000 = 996,000 bytes before alignment. The 64-byte file header lives outside the arena. A fixed 16 + 60 capture needs only 3,600 bytes before alignment. The code checks available space including two alignment allowances before allocating. Use shorter windows on full maps. Storage persists until map reset. The recording uses up to 16 player poses per frame and is cancelled on overflow. This limit never filters players in gameplay.
+
+Gpace and Gfinal Shipment replays each used 4,336,544 map bytes, 3,327,058 permanent bytes and 3,434,496 VRAM bytes. VRAM during the Gpace and Gfinal live records measured 3,622,912 bytes. Compare like modes with identical settings. See [capture protocol](HARDWARE_BENCHMARKS.md#recovered-bursts-and-renderer-replay).
+
+## Prop clip groups, 2026-12-13
+
+One ClipGroup holds six unsigned 16-bit bounds, 12 bytes for up to 16 prop triangles. Mesh instances share the same groups. The map allocation occurs after the temporary strip data is consumed. A prop has no cluster list, so its existing g_cbase slot indexes groups. The current batch may borrow the existing 3,072-index EE array. The four world plane floats add 16 bytes to Vu1View. The allocator declines the optional table if its cost plus alignment exceeds the remaining space. vu1w_init clears the pointer on a map change.
+
+Across 20 fixed PCSX2 views the final map usage increase ranged from 8,448 to 21,478 bytes including alignment, averaging 17,456. Maximum map arena peak rose from 18,704,084 to 18,712,532 of 21,364,736 bytes. Permanent arena use and GS allocation matched per map. Arena capacities and asset formats are unchanged.
+
+## 0.0.13 clip scratch, 2026-12-13
+
+scene_set_world sizes camera scratch to the largest batch. The old 20 bytes per vertex held XYZ and UV. The new 12 bytes hold XYZ, plus the same separate flag byte as before. Quantized UVs remain in the source mesh. B to Dfinal or Epace saved 6,608 to 78,160 bytes of aligned permanent arena use across 20 PCSX2 boots, averaging 19,411 bytes. The maximum permanent high water fell from 3,557,787 to 3,523,290 bytes. The map peak remained 18,704,084 bytes. GS allocation was unchanged per pose. Arena capacities are unchanged. Two 12-vertex polygon arrays remain on the stack. The extra three-vertex copy is gone.
+
+## 0.0.13 sort scratch, 2026-12-13
+
+Two 8,192 × 8-byte arrays serve the world. Distance sorting returns the result to the source after two stable passes. Prop sorting borrows the idle scratch for at most 1,024 records. Class selection takes it next. Only the final class may overwrite the world list, once selection is complete. The three layer passes leave output there. These are EE-only lists and no DMA tag points into them.
+
+The instrumented ELF BSS fell from 1,054,276 to 988,740 bytes. Removing prop sort scratch from props_init saved 8,192 permanent bytes on each of 20 PCSX2 boots. The arrays in the map arena, frame scratch sizes and GS allocations are unchanged. The largest observed B permanent peak was 3,557,787 bytes of 3,670,016, map peak 18,704,084 of 21,364,736. Development capture reserves 4,800 bytes of interval samples plus counters. Release omits them. See [per-map results](HARDWARE_BENCHMARKS.md).
+
 Status: **Milestone 1 measurements, PCSX2 only.** Nothing here is hardware-validated.
 
 ## EE RAM (32 MiB)
@@ -167,3 +197,11 @@ Cluster triangle lists for the EE clip path (2026-12-09), 2 bytes a triangle of 
 ## Middle player body (2026-12-09)
 
 The player file gains two bodies (the near ones simplified to about 900 triangles, 906-1,116 vertices), so files grow from 582-717 KB to 779-914 KB. The file buffer is 1,024 KiB (was 768), the ST/Q table for the VU0 path holds 9,200 vertices (was 7,300, 30 KiB more static data). To pay for it the permanent arena is 3,584 KiB (was 3,200) and the map arena 21,376 KiB (was 21,760). Loading checked in PCSX2 only: see OPTIMIZATION_REPORT.
+
+World clip boxes (2026-12-13): 12 bytes per cluster and per 16 triangles of an unclustered batch, in the map arena. Backlot: 149,112 bytes
+(12,426 boxes), replacing the prop-only groups; map arena 15,662 of 20,864 KiB. Optional: without room the EE looks at whole flagged clusters.
+
+## Weapon packets (2026-12-13)
+
+The 591 KiB cached drawing list is now two ready packets of 296 KiB each; projected vertices and camera positions are smaller too. Permanent arena use on `mp_countdown` went from 3,422,530 to
+3,311,170 bytes (109 KiB less; PCSX2). The body list's 14 KiB static buffer is gone.

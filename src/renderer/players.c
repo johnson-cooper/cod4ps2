@@ -15,6 +15,8 @@
 #include "debug/perf.h"
 #include "filesystem/fs.h"
 #include "platform/gfx.h"
+#include "renderer/gs_stq.h"
+#include "renderer/vu0_vertex.h"
 
 #define PL_FILE_MAX KIB(1024)
 #define PL_MODELS 6u            /* allies, axis; the same two coarser; the same two at a middle detail (a 4-model file has no middle) */
@@ -24,7 +26,7 @@
 #define PL_MAX_MATS 4u
 #define PL_FRAMES 20u
 #define PL_VRAM KIB(128)
-#define PL_STQ 300u            /* vertices per gsKit list call (a multiple of 3) */
+#define PL_CHUNK 2000u         /* triangles per GIF tag (at most 10922) */
 #define PL_TRI_BUDGET 5000u    /* per frame: the gsKit one-shot queue is shared with the rest of the frame */
 #define PL_MAX_DRAW 24u
 #define PL_UNIT 0.0254f        /* CoD4 inches -> the scene's metres */
@@ -56,7 +58,6 @@ void players_set_mid(int on) { g_pl_mid = on; }   /* test: 0 draws the detailed 
 static unsigned g_nmodels = 4u;
 static uint8_t *g_file;
 static PlScreen *g_scr;
-static GSPRIMSTQPOINT g_list[PL_STQ] __attribute__((aligned(16)));
 static uint32_t g_vram;
 static PlModel g_model[PL_MODELS];
 static int g_loaded;
@@ -242,66 +243,10 @@ static void body_scalar(GSGLOBAL *gs, const SceneView *v, const PlModel *m, unsi
 
 }
 
-/* The body vertices on VU0 (macro mode; nothing else in the program uses it). Per vertex: the two frames' packed positions become float
- * vectors (the integers; the 1/16 and 1/8 steps and the -64/-16 offsets are folded into the matrix), are blended, rotated into the view,
- * divided by depth, and turned into the screen position, the GS fixed-point x/y, the depth integer and s/t/q: about 20 vector operations
- * where the scalar loop needs about 200 instructions. The VU rounds toward zero, so results differ from the FPU's in the last bits. */
-typedef union { float f[12]; int32_t i[12]; uint64_t q[6]; } PlOut __attribute__((aligned(16)));
+/* The body vertices on VU0 (vu0_vertex.h). The two frames' packed positions become integer vectors; the 1/16 and 1/8 steps and the
+ * -64/-16 offsets are folded into the matrix. */
 static float g_kc[36] __attribute__((aligned(16)));
-static PlOut g_out;
-
-static inline void vu0_load_consts(const float *kc)
-{
-    __asm__ volatile(
-        "lqc2 $vf1, 0(%[kc])\n"
-        "lqc2 $vf2, 16(%[kc])\n"
-        "lqc2 $vf3, 32(%[kc])\n"
-        "lqc2 $vf4, 48(%[kc])\n"
-        "lqc2 $vf5, 64(%[kc])\n"
-        "lqc2 $vf6, 80(%[kc])\n"
-        "lqc2 $vf7, 96(%[kc])\n"
-        "lqc2 $vf10, 112(%[kc])\n"
-        "lqc2 $vf20, 128(%[kc])\n"
-        :
-        : [kc] "r"(kc)
-        : "memory");
-}
-
-static inline void vu0_vertex(uint64_t alo, uint64_t ahi, uint64_t blo, uint64_t bhi, const float *uvq, PlOut *out)
-{
-    uint64_t qa, qb;
-    __asm__ volatile(
-        "pcpyld %[qa], %[ahi], %[alo]\n"
-        "pcpyld %[qb], %[bhi], %[blo]\n"
-        "qmtc2 %[qa], $vf8\n"
-        "qmtc2 %[qb], $vf9\n"
-        "lqc2 $vf19, 0(%[uv])\n"
-        "vitof0.xyzw $vf8, $vf8\n"
-        "vitof0.xyzw $vf9, $vf9\n"
-        "vsub.xyz $vf9, $vf9, $vf8\n"
-        "vmulaw.xyz $ACC, $vf8, $vf0\n"
-        "vmaddx.xyz $vf8, $vf9, $vf10\n"
-        "vmulaw.xyzw $ACC, $vf7, $vf0\n"
-        "vmaddax.xyzw $ACC, $vf4, $vf8\n"
-        "vmadday.xyzw $ACC, $vf5, $vf8\n"
-        "vmaddz.xyzw $vf11, $vf6, $vf8\n"
-        "vdiv $Q, $vf0w, $vf11z\n"
-        "vwaitq\n"
-        "vmulq.xyzw $vf12, $vf11, $Q\n"
-        "vmulq.xyzw $vf18, $vf19, $Q\n"
-        "vmulaw.xyzw $ACC, $vf1, $vf0\n"
-        "vmaddaq.xyzw $ACC, $vf3, $Q\n"
-        "vmadd.xyzw $vf14, $vf12, $vf2\n"
-        "vftoi4.xy $vf17, $vf14\n"
-        "vftoi0.z $vf17, $vf14\n"
-        "vaddz.w $vf17, $vf20, $vf11\n"
-        "sqc2 $vf14, 0(%[out])\n"
-        "sqc2 $vf17, 16(%[out])\n"
-        "sqc2 $vf18, 32(%[out])\n"
-        : [qa] "=&r"(qa), [qb] "=&r"(qb)
-        : [alo] "r"(alo), [ahi] "r"(ahi), [blo] "r"(blo), [bhi] "r"(bhi), [uv] "r"(uvq), [out] "r"(out)
-        : "memory");
-}
+static Vu0Out g_out;
 
 static void body_vu0(GSGLOBAL *gs, const SceneView *v, const PlModel *m, unsigned nv, const uint32_t *a, const uint32_t *b, float t,
                      const float mx[3], const float my[3], const float mz[3], const float tr[3])
@@ -401,6 +346,36 @@ static void body_selftest(GSGLOBAL *gs, const SceneView *v, const PlModel *m, co
 
 #endif
 
+/* The visible ones of `tris` triangles, written straight into the gsKit queue: room for all of them is taken first and the unused
+ * end is given back. Returns the triangles written. */
+static unsigned emit_tris(GSGLOBAL *gs, const GSTEXTURE *tex, const uint16_t *id, unsigned tris)
+{
+    GSQUEUE *const q = gs->CurQueue;
+    const GSQUEUE before = *q;   /* put back if nothing is visible: nothing at all is sent then */
+    gs_stq_head(gs, tex);
+    const unsigned room = GS_STQ_QWC(tris);
+    GsU64 *const tag = (GsU64 *)gsKit_heap_alloc(gs, room, 16 * room, GIF_AD);   /* the address/data type: its tag is never patched later */
+    GsU64 *d = tag + 2;
+    for (unsigned k = 0; k < tris; k++, id += 3) {
+        const PlScreen *s0 = &g_scr[id[0]], *s1 = &g_scr[id[1]], *s2 = &g_scr[id[2]];
+        /* a triangle reaching behind the near plane is dropped: only possible when standing inside someone */
+        if (((s0->out | s1->out | s2->out) & (OUT_NEAR | OUT_WILD)) || (s0->out & s1->out & s2->out)) continue;
+        if ((s1->sx - s0->sx) * (s2->sy - s0->sy) - (s1->sy - s0->sy) * (s2->sx - s0->sx) <= 0.0f) continue;   /* back face */
+        const GsU64 *v0 = (const GsU64 *)&s0->g, *v1 = (const GsU64 *)&s1->g, *v2 = (const GsU64 *)&s2->g;   /* data at 0, 2 and 4 */
+        d[0] = v0[0]; d[1] = v0[2]; d[2] = v0[4];
+        d[3] = v1[0]; d[4] = v1[2]; d[5] = v1[4];
+        d[6] = v2[0]; d[7] = v2[2]; d[8] = v2[4];
+        d += 9;
+    }
+    const unsigned n = (unsigned)(d - (tag + 2)) / 9u;
+    if (!n) { *q = before; return 0; }
+    gs_stq_tag(tag, n);
+    const unsigned spare = room - GS_STQ_QWC(n);
+    q->pool_cur = (uint8_t *)q->pool_cur - 16u * spare;
+    q->tag_size -= spare;
+    return n;
+}
+
 /* One body; returns the triangles sent. */
 static unsigned draw_one(GSGLOBAL *gs, const SceneView *v, const PlayerPose *p, PlModel *m)
 {
@@ -436,20 +411,14 @@ static unsigned draw_one(GSGLOBAL *gs, const SceneView *v, const PlayerPose *p, 
     perf_add(PERF_PL_NV, m->nv);
     unsigned sent = 0;
     for (unsigned mi = 0; mi < m->nm; mi++) {
-        GSTEXTURE *tex = &m->tex[mi];
+        const GSTEXTURE *tex = &m->tex[mi];
         if (!tex->Vram) continue;
         const uint16_t *id = m->idx + 3u * m->mat[mi].first_tri;
-        unsigned n = 0;
-        for (unsigned k = 0; k < m->mat[mi].tri_count; k++, id += 3) {
-            const PlScreen *s0 = &g_scr[id[0]], *s1 = &g_scr[id[1]], *s2 = &g_scr[id[2]];
-            /* a triangle reaching behind the near plane is dropped: only possible when standing inside someone */
-            if (((s0->out | s1->out | s2->out) & (OUT_NEAR | OUT_WILD)) || (s0->out & s1->out & s2->out)) continue;
-            if ((s1->sx - s0->sx) * (s2->sy - s0->sy) - (s1->sy - s0->sy) * (s2->sx - s0->sx) <= 0.0f) continue;   /* back face */
-            g_list[n] = s0->g; g_list[n + 1] = s1->g; g_list[n + 2] = s2->g;
-            n += 3;
-            if (n == PL_STQ) { gsKit_prim_list_triangle_goraud_texture_stq_3d(gs, tex, (int)n, g_list); sent += n / 3u; n = 0; }
+        for (unsigned left = m->mat[mi].tri_count; left; ) {
+            const unsigned c = left < PL_CHUNK ? left : PL_CHUNK;
+            sent += emit_tris(gs, tex, id, c);
+            id += 3u * c; left -= c;
         }
-        if (n) { gsKit_prim_list_triangle_goraud_texture_stq_3d(gs, tex, (int)n, g_list); sent += n / 3u; }
     }
     perf_add(PERF_PL_T, ee_cycles() - pc1);
     perf_add(PERF_PL_NT, m->nt);

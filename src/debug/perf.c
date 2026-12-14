@@ -1,5 +1,6 @@
 /* CoD4PS2 - see perf.h. SPDX-License-Identifier: GPL-3.0-only */
 #include "debug/perf.h"
+#include "debug/bench.h"
 
 #include <stdio.h>
 
@@ -29,7 +30,7 @@ void perf_frame_end(void)
     g_frames = 0;
     {   /* the same numbers as the panel, to the log every fifth second (emulator or a serial console) */
         static unsigned windows;
-        if (++windows % 5u == 0u) {
+        if (++windows % 5u == 0u && !bench_active()) {
             const float per_ms = (float)EE_HZ / 1000.0f;
             const float *m = g_shown;
             printf("perf: frame %.1f world %.1f clip %.1f (xform %.1f tri %.1f) trace %.1f (in waits %.1f) %.0f lines %.0f players, wait vu %.1f players %.1f%s",

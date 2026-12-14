@@ -1,5 +1,13 @@
 # Porting plan and milestone tracker
 
+## 2026-12-13 merged optimisations (PCSX2 only)
+
+A longer world chain (32,000 tags) sent in smaller pieces, a one-pass VU1 program (PIPE 3, the default), a development-only combat load for the bench, sight lines that stop at the first hit, and player bodies and the first-person weapon that write their own GS packets. The maintainer ran it on a console with re-converted maps and reported 30+ FPS on heavy maps (no figures). Next: measure there, then look at what a combat load still costs (PERFORMANCE.md).
+
+## 2026-12-13 performance work
+
+The default renderer reuses sort storage, stores only XYZ in clip scratch, and alternates two polygon buffers. Development captures now include repeatable turns. Compare A/B for sorting, Dbase/Dfinal for clipping and TurnBase/TurnD for motion. Compare TurnD/Epace for pacing at the one-field boundary. F16 moves world plane setup out of the batch loop and narrows EE work for prop meshes. Compare Fref/F16 on hardware with matched views and turns. Gtrace/Gfinal isolate hold entry on recorded flip intervals and repeatable turns. Matched scene playback now covers two eight-bot captures. Full network and input replay remains open. See [pacing tests](HARDWARE_BENCHMARKS.md#recovered-bursts-and-renderer-replay). Keep the compact tag trial B/C separate. See [plan](NEXT_GEN_OPTIMIZATION_PLAN.md), [benchmark record](HARDWARE_BENCHMARKS.md), [VU1](VU1_OPTIMIZATION.md) and [visual protocol](PC_VISUAL_PARITY.md). Lighting and residency remain research items.
+
 Last updated 2026-12-07. "Done" below means seen working in PCSX2 unless hardware is named.
 
 | # | Milestone | Status |

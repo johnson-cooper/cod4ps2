@@ -13,7 +13,7 @@ GSGLOBAL *gfx_init(void);
 /* Which screen clear gfx_begin_frame uses. */
 void gfx_set_narrow_clear(int on);
 void gfx_begin_frame(GSGLOBAL *gs, uint64_t clear_rgba);
-void gfx_end_frame(GSGLOBAL *gs, int hold_30hz);   /* hold_30hz: wait one extra vertical blank so every frame lasts two */   /* kicks the queue, waits vsync, flips */
+uint32_t gfx_end_frame(GSGLOBAL *gs, int hold_30hz);   /* hold_30hz: wait one extra vertical blank so every frame lasts two */   /* kicks the queue, waits vsync, flips */
 unsigned gfx_vram_used(const GSGLOBAL *gs);   /* bytes below the texture pointer + allocated textures */
 
 #endif

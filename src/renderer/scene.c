@@ -13,6 +13,9 @@
 #include "memory/arena.h"
 #include "platform/gfx.h"
 #include "debug/perf.h"
+#include "debug/bench.h"
+#include "renderer/vis_sort.h"
+#include "renderer/world_clip.h"
 #include "renderer/vu1.h"
 #include "core/look.h"
 #include "renderer/vu1_world.h"
@@ -21,7 +24,7 @@
 #define ROOM_H 5.0f
 #define TILE 2.0f
 #define EYE_H 1.7f
-#define NEAR_Z 0.15f
+#define NEAR_Z WORLD_NEAR_Z
 #define FAR_Z 400.0f
 /* 16-bit depth buffer (restored to the state before the 24-bit experiment). */
 #define ZMAX 65000.0f   /* 16-bit depth, as before the 24-bit experiment */
@@ -37,14 +40,13 @@ void scene_set_fov(float deg)
 }
 #define PLAYER_R 0.4f
 #define WALK_SPEED 5.0f
-#define MAX_POLY 12
+#define MAX_POLY WORLD_CLIP_CAP
 
 enum { TEX_FLOOR, TEX_WALL, TEX_CRATE, TEX_COUNT };
 
 typedef struct { float x, y, z; } V3;
 typedef struct { V3 v[4]; V3 n; uint8_t tex; } Quad;
 typedef struct { float minx, minz, maxx, maxz; } Box2;
-typedef struct { float x, y, z, u, v; } CV;   /* camera-space vertex + texel UV */
 
 static GSTEXTURE g_tex[TEX_COUNT];
 static Quad *g_quads;
@@ -267,30 +269,6 @@ void scene_view(const Camera *c, SceneView *out)
     out->z_min = ZOFF;
 }
 
-static int clip_plane(const CV *in, int n, CV *out, int plane, const View *v)
-{
-    int m = 0;
-    for (int i = 0; i < n; i++) {
-        const CV *a = &in[i], *b = &in[(i + 1) % n];
-        float da, db;
-        switch (plane) {
-        case 0: da = a->z - NEAR_Z;           db = b->z - NEAR_Z;           break;
-        case 1: da = v->gx * a->z - a->x;     db = v->gx * b->z - b->x;     break;
-        case 2: da = v->gx * a->z + a->x;     db = v->gx * b->z + b->x;     break;
-        case 3: da = v->gy * a->z - a->y;     db = v->gy * b->z - b->y;     break;
-        default: da = v->gy * a->z + a->y;    db = v->gy * b->z + b->y;     break;
-        }
-        if (da >= 0 && m < MAX_POLY)
-            out[m++] = *a;
-        if ((da >= 0) != (db >= 0) && m < MAX_POLY) {
-            float t = da / (da - db);
-            out[m++] = (CV){a->x + (b->x - a->x) * t, a->y + (b->y - a->y) * t, a->z + (b->z - a->z) * t,
-                            a->u + (b->u - a->u) * t, a->v + (b->v - a->v) * t};
-        }
-    }
-    return m;
-}
-
 static int depth_to_z_inv(float inv)
 {
     /* Same as depth_to_z(1/inv) without a second division. */
@@ -361,8 +339,7 @@ static int decal_zbias(const RmsMaterial *m)
 #define STQ_CAP (STQ_FLUSH + 3 * MAX_POLY)
 
 static const Clp *g_clp;
-static float *g_tv;           /* camera-space vertices of the batch being drawn: x,y,z,u,v per vertex */
-static unsigned g_tv_cap;
+static float (*g_tv)[3];      /* camera XYZ only. Unpack UVs for surviving triangles. */
 static uint8_t *g_tvf;         /* per vertex of that batch: the VU1 would reject it */
 static uint64_t *g_mip_tbp;   /* per material: GS MIPTBP1 (levels 1..3) */
 static uint8_t *g_mip_n;      /* per material: resident mip levels below the base */
@@ -613,7 +590,7 @@ int scene_set_world(GSGLOBAL *gs, const Rms *rms, const Clp *clp, Arena *perm)
     for (uint32_t i = 0; i < rms->n_batches; i++)
         if (rms->batches[i].n_verts > mx)
             mx = rms->batches[i].n_verts;
-    g_tv = (float *)arena_alloc(perm, (size_t)mx * 5 * sizeof(float), 16);
+    g_tv = arena_alloc(perm, (size_t)mx * sizeof(*g_tv), 16);
     g_tvf = (uint8_t *)arena_alloc(perm, mx ? mx : 1, 16);
     g_stq = (GSPRIMSTQPOINT *)arena_alloc(perm, sizeof(GSPRIMSTQPOINT) * STQ_CAP, 16);
     const int cull_ok = cull_init(perm, rms);
@@ -629,7 +606,6 @@ int scene_set_world(GSGLOBAL *gs, const Rms *rms, const Clp *clp, Arena *perm)
         printf("scene: no room for the level in the permanent arena (%u of %u KiB used)\n", (unsigned)(perm->used / 1024u), (unsigned)(perm->size / 1024u));
         return 0;
     }
-    g_tv_cap = mx;
     if (!props_init(perm, rms))
         printf("scene: no room for the prop table\n");
     g_clp = clp;
@@ -656,7 +632,7 @@ int scene_set_world(GSGLOBAL *gs, const Rms *rms, const Clp *clp, Arena *perm)
            (unsigned)(mem_arena(ARENA_MAP)->size / 1024u), (unsigned)(perm->used / 1024u), (unsigned)(perm->size / 1024u));
     g_rms = rms;
     printf("scene: world mesh %u batches, %u verts, %u tris; scratch %u KiB\n", (unsigned)rms->n_batches, (unsigned)rms->n_verts,
-           (unsigned)(rms->n_indices / 3), (unsigned)(mx * 20 / 1024));
+           (unsigned)(rms->n_indices / 3), (unsigned)(mx * sizeof(*g_tv) / 1024));
     return 1;
 }
 
@@ -766,47 +742,6 @@ static void world_tick(Camera *c, const PadState *pad, float dt)
     c->z += (cy * cp * fwd - sy * strafe) * speed * dt;
     if (pad->down & PB_R1) c->y += speed * 0.5f * dt;
     if (pad->down & PB_L1) c->y -= speed * 0.5f * dt;
-}
-
-typedef struct { float key; uint16_t batch; uint8_t cls; uint8_t sk; } Vis;   /* cls: 0 opaque, 1 alpha-tested, 2 blended; sk: material sort key */
-
-/* Decals and blends are layered: ascending material sort key first (as the original draws them), then nearest-first. */
-/* By material sort key (< 64), then batch index: three stable counting passes. */
-static void sort_layers(Vis *v, Vis *tmp, unsigned n)
-{
-    for (unsigned pass = 0; pass < 3; pass++) {
-        Vis *src = (pass & 1u) ? tmp : v, *dst = (pass & 1u) ? v : tmp;
-        unsigned at[256] = { 0 }, sum = 0;
-        for (unsigned i = 0; i < n; i++) at[pass < 2 ? (src[i].batch >> (8u * pass)) & 255u : src[i].sk]++;
-        for (unsigned d = 0; d < 256u; d++) { const unsigned c = at[d]; at[d] = sum; sum += c; }
-        for (unsigned i = 0; i < n; i++) dst[at[pass < 2 ? (src[i].batch >> (8u * pass)) & 255u : src[i].sk]++] = src[i];
-    }
-    memcpy(v, tmp, sizeof *v * n);
-}
-
-/* Nearest first. The keys are positive floats, so their top 16 bits order them to better than 1 %; two counting passes over those
- * are several times faster than qsort for the thousands of batches a large map has in view. */
-static void sort_by_key(Vis *v, Vis *tmp, unsigned n)
-{
-    for (unsigned shift = 16; shift < 32; shift += 8) {
-        unsigned at[256] = { 0 }, sum = 0;
-        for (unsigned i = 0; i < n; i++) {
-            uint32_t k;
-            memcpy(&k, &v[i].key, sizeof k);
-            at[(k >> shift) & 255u]++;
-        }
-        for (unsigned d = 0; d < 256u; d++) {
-            const unsigned c = at[d];
-            at[d] = sum;
-            sum += c;
-        }
-        for (unsigned i = 0; i < n; i++) {
-            uint32_t k;
-            memcpy(&k, &v[i].key, sizeof k);
-            tmp[at[(k >> shift) & 255u]++] = v[i];
-        }
-        memcpy(v, tmp, sizeof *v * n);
-    }
 }
 
 /* Solid surfaces: within each run of the nearest-first list, those of one material are put together, so that the GS keeps its
@@ -940,39 +875,41 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
 
     const uint32_t c_a = ee_cycles();
     /* Dequantise, world_to_scene and the view rotation folded into one affine transform of the quantised position. */
-    float mx[3][3], tx[3];
+    float mx[3][3], tx[3], ext[3];
     {
-        float o[3], ext[3], axis[3];
+        float o[3];
         world_to_scene(b->mins, o);
         o[0] -= v.pos.x; o[1] -= v.pos.y; o[2] -= v.pos.z;
         const V3 *row[3] = { &v.right, &v.up, &v.fwd };
         for (int k = 0; k < 3; k++) ext[k] = (b->maxs[k] - b->mins[k]) * (1.0f / 65535.0f);
-        for (int r_ = 0; r_ < 3; r_++) tx[r_] = o[0] * row[r_]->x + o[1] * row[r_]->y + o[2] * row[r_]->z;
-        for (int c = 0; c < 3; c++) {   /* the scene-space step of one unit of quantised axis c */
-            float unit[3] = { 0.0f, 0.0f, 0.0f }, zero[3] = { 0.0f, 0.0f, 0.0f }, z0[3];
-            unit[c] = ext[c];
-            world_to_scene(unit, axis);
-            world_to_scene(zero, z0);
-            for (int k = 0; k < 3; k++) axis[k] -= z0[k];
-            for (int r_ = 0; r_ < 3; r_++) mx[r_][c] = axis[0] * row[r_]->x + axis[1] * row[r_]->y + axis[2] * row[r_]->z;
+        /* world_to_scene scales axes and swaps Y/Z. Each basis vector has
+         * only one nonzero component. Keep the scale before the rotation. */
+        for (int j = 0; j < 3; j++) {
+            tx[j] = o[0] * row[j]->x + o[1] * row[j]->y + o[2] * row[j]->z;
+            mx[j][0] = ext[0] * WORLD_SCALE * row[j]->x;
+            mx[j][1] = ext[1] * WORLD_SCALE * row[j]->z;
+            mx[j][2] = ext[2] * WORLD_SCALE * row[j]->y;
         }
     }
 #if CLIP_VU0
     static float cols[16] __attribute__((aligned(16)));
     static float res[8] __attribute__((aligned(16)));
-    for (int c = 0; c < 3; c++) { cols[4 * c] = mx[0][c]; cols[4 * c + 1] = mx[1][c]; cols[4 * c + 2] = mx[2][c]; cols[4 * c + 3] = 0.0f; }
-    cols[12] = tx[0]; cols[13] = tx[1]; cols[14] = tx[2]; cols[15] = 0.0f;
+    if (g_clip_vu0 && !tl && b->n_verts >= 2) {
+        for (int c = 0; c < 3; c++) { cols[4 * c] = mx[0][c]; cols[4 * c + 1] = mx[1][c]; cols[4 * c + 2] = mx[2][c]; cols[4 * c + 3] = 0.0f; }
+        cols[12] = tx[0]; cols[13] = tx[1]; cols[14] = tx[2]; cols[15] = 0.0f;
+    }
 #endif
     /* With violators_only, mark each vertex the VU1 would reject, once: most triangles have none and are skipped at once. */
     const float lim_x = 1400.0f * 1.005f * 0.995f / v.fx, lim_y = 1400.0f * 1.005f * 0.995f / v.fy;
+    if (!tl && violators_only && (!g_clip_vu0 || (uint32_t)(b - r->batches) < r->n_world_batches))
+        tl = vu1w_clip_tris(r, (uint32_t)(b - r->batches), mx, tx, lim_x, lim_y, v.gx, v.gy, NEAR_Z, &ntl);
     unsigned violating = 0, n_viol = 0;
-    const int uv_later = g_fix_clip && violators_only;   /* texture coordinates only for the corners of what is clipped */
     /* Two vertices at a time: the R5900 FPU takes several cycles per operation, and the second vertex's multiplies fill the first one's
      * waits. The sums are written in the same order as for one vertex, so the numbers are bit for bit the same. */
     const unsigned nv = tl ? 0u : b->n_verts;
     unsigned i = 0;
     for (; i + 1u < nv; i += 2u) {
-        float *o = &g_tv[5u * i], *o1 = o + 5;
+        float *o = g_tv[i], *o1 = g_tv[i + 1u];
         float x0, y0, z0, x1, y1, z1;
 #if CLIP_VU0
         if (g_clip_vu0) {
@@ -992,12 +929,6 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
         }
         o[0] = x0; o[1] = y0; o[2] = z0;
         o1[0] = x1; o1[1] = y1; o1[2] = z1;
-        if (!uv_later) {
-            o[3] = bv[i].uv[0] * b->uv_scale[0];
-            o[4] = bv[i].uv[1] * b->uv_scale[1];
-            o1[3] = bv[i + 1u].uv[0] * b->uv_scale[0];
-            o1[4] = bv[i + 1u].uv[1] * b->uv_scale[1];
-        }
         if (violators_only) {
             const unsigned out0 = z0 < NEAR_Z * 1.005f || fabsf(x0) > lim_x * z0 || fabsf(y0) > lim_y * z0;
             const unsigned out1 = z1 < NEAR_Z * 1.005f || fabsf(x1) > lim_x * z1 || fabsf(y1) > lim_y * z1;
@@ -1010,14 +941,10 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
     }
     for (; i < nv; i++) {
         const float px = bv[i].p[0], py = bv[i].p[1], pz = bv[i].p[2];
-        float *o = &g_tv[5 * i];
+        float *o = g_tv[i];
         o[0] = tx[0] + px * mx[0][0] + py * mx[0][1] + pz * mx[0][2];
         o[1] = tx[1] + px * mx[1][0] + py * mx[1][1] + pz * mx[1][2];
         o[2] = tx[2] + px * mx[2][0] + py * mx[2][1] + pz * mx[2][2];
-        if (!uv_later) {
-            o[3] = bv[i].uv[0] * b->uv_scale[0];
-            o[4] = bv[i].uv[1] * b->uv_scale[1];
-        }
         if (violators_only) {
             const unsigned out = o[2] < NEAR_Z * 1.005f || fabsf(o[0]) > lim_x * o[2] || fabsf(o[1]) > lim_y * o[2];
             const CV p = { o[0], o[1], o[2], 0.0f, 0.0f };
@@ -1028,22 +955,27 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
     }
     unsigned nxf = 0;
     if (tl) {   /* only the corners of the listed triangles, each once (0xFF in the flags: not done yet; a done one is at most 0x3F) */
-        for (unsigned q = 0; q < ntl; q++)
-            for (int k = 0; k < 3; k++) g_tvf[ix[3u * tl[q] + (unsigned)k]] = 0xFFu;
+        /* Dense lists used to walk the indices twice just to invalidate the flags.
+         * Keep scattered invalidation for a few triangles in a very large batch. */
+        if (b->n_verts <= 8u * ntl) {
+            memset(g_tvf, 0xFF, b->n_verts);
+        } else {
+            for (unsigned q = 0; q < ntl; q++) {
+                const uint16_t *tri = ix + 3u * tl[q];
+                g_tvf[tri[0]] = g_tvf[tri[1]] = g_tvf[tri[2]] = 0xFFu;
+            }
+        }
         for (unsigned q = 0; q < ntl; q++) {
+            const uint16_t *tri = ix + 3u * tl[q];
             for (int k = 0; k < 3; k++) {
-                const unsigned vi = ix[3u * tl[q] + (unsigned)k];
+                const unsigned vi = tri[k];
                 if (g_tvf[vi] != 0xFFu) continue;
                 nxf++;
                 const float px = bv[vi].p[0], py = bv[vi].p[1], pz = bv[vi].p[2];
-                float *o = &g_tv[5u * vi];
+                float *o = g_tv[vi];
                 o[0] = tx[0] + px * mx[0][0] + py * mx[0][1] + pz * mx[0][2];
                 o[1] = tx[1] + px * mx[1][0] + py * mx[1][1] + pz * mx[1][2];
                 o[2] = tx[2] + px * mx[2][0] + py * mx[2][1] + pz * mx[2][2];
-                if (!uv_later) {
-                    o[3] = bv[vi].uv[0] * b->uv_scale[0];
-                    o[4] = bv[vi].uv[1] * b->uv_scale[1];
-                }
                 const unsigned out = o[2] < NEAR_Z * 1.005f || fabsf(o[0]) > lim_x * o[2] || fabsf(o[1]) > lim_y * o[2];
                 const CV p = { o[0], o[1], o[2], 0.0f, 0.0f };
                 g_tvf[vi] = (uint8_t)(out | (outcode(&p, &v) << 1));
@@ -1052,10 +984,12 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
             }
         }
         perf_add(PERF_XV, nxf); perf_add(PERF_XVIOL, n_viol);
+        if ((uint32_t)(b - r->batches) < r->n_world_batches) perf_add(PERF_XV_LIST, nxf);
     }
-    if (violators_only && !tl) { perf_add(PERF_XV, nv); perf_add(PERF_XVIOL, n_viol); }
-    float ext[3];   /* quantised units to world units, for the face normals below */
-    for (int k = 0; k < 3; k++) ext[k] = (b->maxs[k] - b->mins[k]) * (1.0f / 65535.0f);
+    if (violators_only && !tl) {
+        perf_add(PERF_XV, nv); perf_add(PERF_XVIOL, n_viol);
+        if ((uint32_t)(b - r->batches) < r->n_world_batches) perf_add(PERF_XV_FULL, nv);
+    }
     st->w_batches_drawn++;
     const uint32_t c_b = ee_cycles();
     g_cyc_xform += c_b - c_a;
@@ -1074,20 +1008,27 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
         /* The batch was drawn by the VU1, which drops every triangle with a vertex nearer than the near limit or outside the guard
          * band (vu1_world.vsm); only those are drawn here, clipped. The margin makes this set a superset (a sliver may be drawn
          * twice, never missed). */
+        unsigned outside = 0;
         if (violators_only) {
             const unsigned f0 = g_tvf[id[0]], f1 = g_tvf[id[1]], f2 = g_tvf[id[2]];
-            if (!((f0 | f1 | f2) & 1u) || ((f0 & f1 & f2) >> 1))
+            const unsigned combined = f0 | f1 | f2;
+            if (!(combined & 1u) || ((f0 & f1 & f2) >> 1))
                 continue;
+            outside = combined >> 1;   /* same view and XYZ as the transform pass */
         }
-        CV p[3];
+        CV p[MAX_POLY], tmp[MAX_POLY];
         for (int k = 0; k < 3; k++) {
-            const float *o = &g_tv[5 * id[k]];
-            p[k] = (CV){ o[0], o[1], o[2], uv_later ? bv[id[k]].uv[0] * b->uv_scale[0] : o[3], uv_later ? bv[id[k]].uv[1] * b->uv_scale[1] : o[4] };
+            const float *o = g_tv[id[k]];
+            p[k] = (CV){ o[0], o[1], o[2], bv[id[k]].uv[0] * b->uv_scale[0], bv[id[k]].uv[1] * b->uv_scale[1] };
         }
-        unsigned o0 = outcode(&p[0], &v), o1 = outcode(&p[1], &v), o2 = outcode(&p[2], &v);
-        if (o0 & o1 & o2)
-            continue;   /* wholly outside one plane */
-        if (violators_only) perf_add(PERF_XTRI, 1u);
+        if (violators_only) {
+            perf_add(PERF_XTRI, 1u);
+            bench_clip_candidate((uint32_t)(b - r->batches), tt, outside);
+        } else {
+            const unsigned o0 = outcode(&p[0], &v), o1 = outcode(&p[1], &v), o2 = outcode(&p[2], &v);
+            if (o0 & o1 & o2) continue;
+            outside = o0 | o1 | o2;
+        }
 
         /* Debug shading: headlight on the camera-space face normal (the mesh has no normals yet). */
         float ax = p[1].x - p[0].x, ay = p[1].y - p[0].y, az = p[1].z - p[0].z;
@@ -1116,16 +1057,11 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
             shade256 = (int)(vu1w_static_shade(wn) * 460.8f);   /* 0.9 * 512: tint * shade >> 9 matches the VU1's sh = shade * 0.5 * 1.8 */
         }
 
-        CV a[MAX_POLY], bb[MAX_POLY];
+        CV *a = p;
         int n = 3;
-        memcpy(a, p, sizeof p);
-        if ((o0 | o1 | o2) != 0) {
-            const unsigned planes = g_fix_clip ? o0 | o1 | o2 : 31u;   /* a plane no corner is outside cuts nothing */
-            for (int plane = 0; plane < 5 && n > 0; plane++) {
-                if (!(planes & (1u << plane))) continue;
-                n = clip_plane(a, n, bb, plane, &v);
-                memcpy(a, bb, sizeof(CV) * (size_t)n);
-            }
+        if (outside) {
+            const unsigned planes = g_fix_clip ? outside : 31u;   /* a plane no corner is outside cuts nothing */
+            a = clip_polygon(p, tmp, &n, planes, v.gx, v.gy);
             if (n < 3)
                 continue;
         }
@@ -1146,7 +1082,7 @@ static void draw_batch(GSGLOBAL *gs, const View *vp, const Rms *r, const RmsBatc
             const int ca = (m->flags & (RMS_MF_DECAL | RMS_MF_BLEND)) && !(m->flags & RMS_MF_ADD) ? (vc[3] + 1) >> 1 : 0x80;   /* decal vertex alpha weights the blend */
             /* Unclipped triangles keep per-vertex tint (gouraud), as the VU1 path does, so a batch switching between the two paths
              * does not change look; clipped polygons fall back to the first vertex's tint. */
-            const int gouraud = (o0 | o1 | o2) == 0;
+            const int gouraud = !outside;
             uint8_t tr_[3], tg_[3], tb_[3];
             for (int k = 0; k < 3; k++) {
                 if (baked) {
@@ -1212,7 +1148,7 @@ static void vu_view(const View *v, Vu1View *o)
     o->world_scale = WORLD_SCALE;
 }
 
-static unsigned log2u(unsigned v) { unsigned n = 0; while ((1u << n) < v) n++; return n; }
+static unsigned log2u(unsigned v) { return v > 1u ? 32u - (unsigned)__builtin_clz(v - 1u) : 0u; }   /* rounded up */
 
 #define ALPHA_NORMAL GS_SETREG_ALPHA(0, 1, 0, 1, 0)       /* Cs * As + Cd * (1 - As) */
 #define ALPHA_ADD GS_SETREG_ALPHA(0, 2, 2, 1, 0x80)        /* Cs + Cd (fixed alpha 1.0) */
@@ -1241,6 +1177,7 @@ static void vu_mat(const GSGLOBAL *gs, const GSTEXTURE *t, unsigned mat, float f
     m->zbias = zbias;
     m->fade_a = 1.0f;
     m->fade_b = 0.0f;
+    m->same = 0;
 }
 
 /* Switches an opaque or cut-out material to blending, so that a fade shows. `level` is the smallest fade of anything in the
@@ -1274,7 +1211,12 @@ static float batch_depth(const View *v, const RmsBatch *b, float *half)
 #define WATCH_BEHIND 0.4f            /* metres: what lies this close behind the middle of a body is not in front of it */
 static float g_watch_at[WATCH_MAX][3];   /* scene space */
 static float g_watch_ext[WATCH_MAX][3];  /* half size of the body's box, scene axes */
-static float g_watch[WATCH_MAX][3];      /* this frame: from the camera to the body's middle */
+/* This frame, per player: the line of sight (from the camera to the body's middle), its squared length, how far along it counts, the
+ * body's larger half size, and a box (relative to the camera) around everything that line of sight as thick as the body can touch. */
+typedef struct { float d[3], dd, te, ext, lo[3], hi[3]; } Watch;
+static Watch g_watch[WATCH_MAX];
+static float g_watch_lo[3], g_watch_hi[3];   /* around all of those boxes: most of what is tested is nowhere near any of them */
+#define WATCH_SLACK 0.01f                    /* metres: the boxes must never be the stricter test */
 static unsigned g_nwatch;
 
 void scene_watch_players(const float (*feet)[3], const uint8_t *lying, unsigned n)
@@ -1290,15 +1232,6 @@ void scene_watch_players(const float (*feet)[3], const uint8_t *lying, unsigned 
     }
 }
 
-static void watch_setup(const View *v)
-{
-    for (unsigned i = 0; i < g_nwatch; i++) {
-        g_watch[i][0] = g_watch_at[i][0] - v->pos.x;
-        g_watch[i][1] = g_watch_at[i][1] - v->pos.y;
-        g_watch[i][2] = g_watch_at[i][2] - v->pos.z;
-    }
-}
-
 /* The part of the line of sight that counts: from the camera to just short of the back of the body. */
 static float watch_end(const float d[3])
 {
@@ -1306,17 +1239,51 @@ static float watch_end(const float d[3])
     return len > WATCH_BEHIND ? 1.0f - WATCH_BEHIND / len : 0.0f;
 }
 
+static void watch_setup(const View *v)
+{
+    for (int a = 0; a < 3; a++) { g_watch_lo[a] = 1e30f; g_watch_hi[a] = -1e30f; }
+    for (unsigned i = 0; i < g_nwatch; i++) {
+        Watch *w = &g_watch[i];
+        w->d[0] = g_watch_at[i][0] - v->pos.x;
+        w->d[1] = g_watch_at[i][1] - v->pos.y;
+        w->d[2] = g_watch_at[i][2] - v->pos.z;
+        w->dd = w->d[0] * w->d[0] + w->d[1] * w->d[1] + w->d[2] * w->d[2];
+        w->te = watch_end(w->d);
+        w->ext = fmaxf(g_watch_ext[i][0], g_watch_ext[i][1]);
+        for (int a = 0; a < 3; a++) {
+            const float end = w->d[a] * w->te, grow = w->ext + WATCH_SLACK;
+            w->lo[a] = (end < 0.0f ? end : 0.0f) - grow;
+            w->hi[a] = (end > 0.0f ? end : 0.0f) + grow;
+            if (w->lo[a] < g_watch_lo[a]) g_watch_lo[a] = w->lo[a];
+            if (w->hi[a] > g_watch_hi[a]) g_watch_hi[a] = w->hi[a];
+        }
+    }
+}
+
+/* 1 if the box (x0, y0, z0)..(x1, y1, z1) overlaps the box lo..hi. */
+static inline int watch_touch(const float lo[3], const float hi[3], float x0, float y0, float z0, float x1, float y1, float z1)
+{
+    return x0 <= hi[0] && x1 >= lo[0] && z0 <= hi[2] && z1 >= lo[2] && y0 <= hi[1] && y1 >= lo[1];
+}
+
+/* 0 when no line of sight can touch the sphere: the cheap part of covers_player. */
+static inline int watch_near(float x, float y, float z, float r)
+{
+    return g_nwatch && watch_touch(g_watch_lo, g_watch_hi, x - r, y - r, z - r, x + r, y + r, z + r);
+}
+
 /* 1 if the sphere (centre relative to the camera) touches a line of sight to one of the players, which is as thick as the body. */
 static int covers_player(float x, float y, float z, float r)
 {
+    if (!watch_near(x, y, z, r)) return 0;
     for (unsigned i = 0; i < g_nwatch; i++) {
-        const float *d = g_watch[i];
-        const float dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        float t = dd > 1e-4f ? (x * d[0] + y * d[1] + z * d[2]) / dd : 0.0f;
-        const float te = watch_end(d);
-        t = t < 0.0f ? 0.0f : (t > te ? te : t);
+        const Watch *w = &g_watch[i];
+        if (!watch_touch(w->lo, w->hi, x - r, y - r, z - r, x + r, y + r, z + r)) continue;
+        const float *d = w->d;
+        float t = w->dd > 1e-4f ? (x * d[0] + y * d[1] + z * d[2]) / w->dd : 0.0f;
+        t = t < 0.0f ? 0.0f : (t > w->te ? w->te : t);
         const float px = x - d[0] * t, py = y - d[1] * t, pz = z - d[2] * t;
-        const float ext = fmaxf(g_watch_ext[i][0], g_watch_ext[i][1]), reach = r + ext;
+        const float reach = r + w->ext;
         if (px * px + py * py + pz * pz <= reach * reach) return 1;
     }
     return 0;
@@ -1325,9 +1292,11 @@ static int covers_player(float x, float y, float z, float r)
 /* The same for a box (scene space, relative to the camera): the line of sight against the box grown by the body's half size. */
 static int box_covers_player(const float lo[3], const float hi[3])
 {
+    if (!g_nwatch || !watch_touch(g_watch_lo, g_watch_hi, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2])) return 0;
     for (unsigned i = 0; i < g_nwatch; i++) {
-        const float *d = g_watch[i];
-        float t0 = 0.0f, t1 = watch_end(d);
+        if (!watch_touch(g_watch[i].lo, g_watch[i].hi, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2])) continue;
+        const float *d = g_watch[i].d;
+        float t0 = 0.0f, t1 = g_watch[i].te;
         int hit = 1;
         for (int a = 0; a < 3 && hit; a++) {
             const float mn = lo[a] - g_watch_ext[i][a], mx = hi[a] + g_watch_ext[i][a];
@@ -1361,7 +1330,10 @@ static int batch_covers_player(const View *v, const RmsBatch *b)
 #define PROP_EE_TRIS 400u          /* triangles per frame the EE may clip for props straddling the near plane */
 
 static float (*g_isph)[4];         /* scene-space bounding sphere of every placement */
-static Vis *g_pvis, *g_pvis_tmp;
+#if PROP_VIS_MAX > MAX_VIS
+#error "Prop sort must fit the world sort scratch"
+#endif
+static Vis *g_pvis;
 static unsigned g_npsel;
 #define PROP_FADE_STEP 24          /* of 255 per frame: about a third of a second */
 #define PROP_SIZE_KEEP 0.8f        /* a prop is still tracked (and can finish fading out) down to this part of PROP_MIN_SIZE */
@@ -1377,10 +1349,9 @@ static int props_init(Arena *perm, const Rms *r)
     if (!r->n_inst) return 1;
     g_isph = (float (*)[4])arena_alloc(perm, sizeof(float) * 4 * r->n_inst, 16);
     g_pvis = (Vis *)arena_alloc(perm, sizeof(Vis) * PROP_VIS_MAX, 16);
-    g_pvis_tmp = (Vis *)arena_alloc(perm, sizeof(Vis) * PROP_VIS_MAX, 16);
     g_pfade = (uint8_t *)arena_alloc(perm, r->n_inst, 16);
     g_pseen = (uint16_t *)arena_alloc(perm, sizeof(uint16_t) * r->n_inst, 16);
-    if (!g_isph || !g_pvis || !g_pvis_tmp || !g_pfade || !g_pseen) { g_isph = NULL; return 0; }
+    if (!g_isph || !g_pvis || !g_pfade || !g_pseen) { g_isph = NULL; return 0; }
     memset(g_pfade, 0, r->n_inst);
     memset(g_pseen, 0, sizeof(uint16_t) * r->n_inst);
     g_pframe = 1;
@@ -1401,7 +1372,7 @@ static int props_init(Arena *perm, const Rms *r)
 }
 
 /* Which placements are drawn this frame: in view, large enough on screen, nearest first until the triangle budget is spent. */
-static void props_cull(const View *v, const Rms *r, float nx, float ny, const uint8_t *seen)
+static void props_cull(const View *v, const Rms *r, float nx, float ny, const uint8_t *seen, Vis *scratch)
 {
     g_npsel = 0;
     g_prop_cyc = 0;
@@ -1414,7 +1385,7 @@ static void props_cull(const View *v, const Rms *r, float nx, float ny, const ui
         const float dx = g_isph[i][0] - v->pos.x, dy = g_isph[i][1] - v->pos.y, dz = g_isph[i][2] - v->pos.z;
         const float d2 = dx * dx + dy * dy + dz * dz;
         const int small = rad * rad * g_zoom * g_zoom < d2 * (PROP_MIN_SIZE * PROP_MIN_SIZE * PROP_SIZE_KEEP * PROP_SIZE_KEEP);
-        if (small && !g_nwatch) continue;
+        if (small && !watch_near(dx, dy, dz, rad)) continue;   /* small and in nobody's way */
         const float lim = WORLD_DRAW_DIST + rad;
         if (d2 > lim * lim) continue;
         const float cz = dx * v->fwd.x + dy * v->fwd.y + dz * v->fwd.z;
@@ -1429,7 +1400,7 @@ static void props_cull(const View *v, const Rms *r, float nx, float ny, const ui
         g_pvis[n].cls = rad * rad * g_zoom * g_zoom >= d2 * (PROP_MIN_SIZE * PROP_MIN_SIZE); g_pvis[n].sk = 0;   /* cls: large enough to be wanted */
         n++;
     }
-    sort_by_key(g_pvis, g_pvis_tmp, n);
+    sort_by_key(g_pvis, scratch, n);
     /* A placement that was in view last frame fades towards drawn or not drawn; one that has just come into view is shown as it
      * should be at once, so that turning round does not make everything fade in. */
     const uint16_t last = g_pframe++;
@@ -1632,6 +1603,12 @@ static inline int sphere_in_view(const View *v, const float *s, float nx, float 
     return cz - r >= NEAR_Z && sx0 >= r * nx && sx1 >= r * nx && sy0 >= r * ny && sy1 >= r * ny && far_in > 0.0f && d2 <= far_in * far_in ? 2 : 1;
 }
 
+/* The opaque pass is handed to VU1 in pieces while the EE is still building it, so that the two work at the same time: a piece
+ * of at least this many chain entries goes out whenever VU1 has finished the one before. */
+#ifndef COD4PS2_SPLIT_TAGS
+#define COD4PS2_SPLIT_TAGS 300u
+#endif
+
 static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
 {
     View v;
@@ -1643,6 +1620,11 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
     vu1w_stats_reset();
     Vu1View vv;
     vu_view(&v, &vv);
+    /* Prop batches have no clusters. Only the world needs these constants. */
+    vv.tx = vv.cx / vv.fx;
+    vv.ty = vv.cy / vv.fy;
+    vv.nx = sqrtf(1.0f + vv.tx * vv.tx);
+    vv.ny = sqrtf(1.0f + vv.ty * vv.ty);
     gsKit_set_clamp(gs, GS_CMODE_REPEAT);   /* world surfaces tile their textures (UVs reach +-100); gsKit's default clamps */
     st->w_batches_in_view = st->w_batches_drawn = st->w_tris_drawn = st->w_tris_over_budget = st->w_tris_atest = st->w_tris_decal = st->w_tris_backface = 0;
     st->w_tour_index = g_tour_i;
@@ -1690,8 +1672,14 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
         }
     }
     st->w_batches_in_view = nvis;
+#ifdef COD4PS2_DEV
+    const uint32_t sort_start = ee_cycles();
+#endif
     sort_by_key(vis, vis_tmp, nvis);
-    props_cull(&v, r, nx, ny, seen);
+#ifdef COD4PS2_DEV
+    perf_add(PERF_SORT, ee_cycles() - sort_start);
+#endif
+    props_cull(&v, r, nx, ny, seen, vis_tmp);
     const uint32_t prop_cull_cyc = g_prop_cyc;   /* inside the cull time below */
     unsigned prop_ee = PROP_EE_TRIS;
     st->w_cyc_cull = ee_cycles() - c_start;
@@ -1724,7 +1712,8 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
         }
         /* Which batches of this class to draw. Opaque and cut-out: nearest-first by the cost-aware key. Blended: the same
          * choice, but then drawn in sort-key order so overlapping decals layer correctly. */
-        static Vis sel[MAX_VIS];
+        /* Both distance sorts are done. Reuse their scratch for this class only. */
+        Vis *sel = vis_tmp;
         unsigned nsel = 0, layer_tris = 0, solid = 0, fading = 0, solid_tris = 0;
         const unsigned seen_last = g_wframe;
         if (cls == 0) g_wframe = g_wframe % 15u + 1u;
@@ -1767,16 +1756,35 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
         }
         /* Sort-key order, then file order within a key: coplanar decals of one key must stack the same way from every position
          * (ordering them by distance made them swap as the camera moved). */
-        if (cls == 2)
-            sort_layers(sel, vis_tmp, nsel);
-        else if (g_fix_setup) {
+        if (cls == 2) {
+            /* Final class: the source list is dead after selection. The odd pass count
+             * leaves the result in vis, ready for drawing without a copy back. */
+            sort_layers(sel, vis, nsel);
+            sel = vis;
+        } else if (g_fix_setup) {
             if (g_fix_sort) group_materials_chained(sel, nsel, r);
             else group_materials(sel, nsel, r);
+        }
+        /* Only opaque surfaces may be split: among them the depth test makes the draw order immaterial. */
+        const int split = cls == 0 && g_fix_overlap && COD4PS2_SPLIT_TAGS;
+        if (split) {
+            /* What is queued already (the clear) goes first. The EE's own triangles are queued from here on, behind the state
+             * they need, and are sent while VU1 is idle between two pieces. */
+            vu1_wait(PERF_WAIT_VU);
+            gsKit_queue_exec(gs);
+            gsKit_set_clamp(gs, GS_CMODE_REPEAT);
+            gsKit_set_test(gs, 0);
+            gsKit_set_primalpha(gs, ALPHA_NORMAL, 0);
         }
         vu1w_begin();
         Vu1Mat made;            /* the setup of material made_for, before any fading */
         unsigned made_for = 0xFFFFFFFFu;
         for (unsigned si = 0; si < nsel; si++) {
+            /* Asking whether VU1 is idle reads five hardware registers: every fourth batch is often enough. */
+            if (split && (si & 3u) == 0 && vu1w_pending_tags() >= COD4PS2_SPLIT_TAGS && vu1_idle()) {
+                vu1w_submit();
+                vu1w_begin();
+            }
             const RmsBatch *b = &r->batches[sel[si].batch];
             int partial = 0;
             if (g_vu_ok && !vu1_fault() && g_mtex[b->material].Vram) {
@@ -1786,10 +1794,12 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                     vm = made;
                 } else {
                     vu_mat(gs, &g_mtex[b->material], b->material, v.fx, cls, add, cls == 2 ? decal_zbias(&r->materials[b->material]) : 0, &vm);
+                    vm.same = (uint32_t)b->material + 1u;   /* cleared below if a fade changes it */
                     made = vm;
                     made_for = b->material;
                 }
                 if (cls == 0 && (g_wfade[sel[si].batch] & 15u) < 15u) {
+                    vm.same = 0;
                     vm.fade_a = (float)(g_wfade[sel[si].batch] & 15u) * (1.0f / 15.0f);
                     vu_mat_blend(gs, &vm, 0, vm.fade_a);
                 }
@@ -1799,6 +1809,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                     const float fa = cls == 1 ? cut_a : layer_a, fb = cls == 1 ? cut_b : layer_b;
                     const float level = fade_at(fa, fb, depth + half);   /* the faintest point of the batch */
                     if (level < 1.0f && !(cls == 1 && batch_covers_player(&v, b))) {
+                        vm.same = 0;
                         if (add) {
                             vm.alpha = GS_SETREG_ALPHA(0, 2, 2, 1, (unsigned)(128.0f * fade_at(fa, fb, depth)));   /* glows ignore vertex alpha */
                         } else {
@@ -1807,14 +1818,17 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
                         }
                     }
                 }
-                const uint32_t ta_ = ee_cycles(), sent_ = send_cycles();
+                const uint32_t ta_ = ee_cycles();
+                uint32_t sending_ = 0;
                 int added_ = vu1w_add_batch(&vv, r, sel[si].batch, &vm);
                 if (!added_) {   /* the chain is full: draw it and start another (handing the rest to the EE overran its packet buffer) */
+                    const uint32_t sent_ = send_cycles();
                     chain_next(gs);
+                    sending_ = send_cycles() - sent_;
                     added_ = vu1w_add_batch(&vv, r, sel[si].batch, &vm);
                 }
                 g_fade_a = vm.fade_a; g_fade_b = vm.fade_b;
-                g_cyc_add += ee_cycles() - ta_ - (send_cycles() - sent_);
+                g_cyc_add += ee_cycles() - ta_ - sending_;
                 if (added_) {
                     const unsigned nt = b->n_indices / 3;
                     st->w_batches_drawn++;
@@ -1832,9 +1846,7 @@ static void world_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
             if (cls == 2)
                 gsKit_set_primalpha(gs, (r->materials[b->material].flags & RMS_MF_ADD) ? ALPHA_ADD : ALPHA_NORMAL, 0);
             if (!partial) { g_fade_a = 1.0f; g_fade_b = 0.0f; }
-            unsigned ntl = 0;
-            const uint16_t *tl = partial ? vu1w_ee_tris(&ntl) : NULL;
-            draw_batch(gs, &v, r, b, st, &pass_budget, cls == 2 ? decal_zbias(&r->materials[b->material]) : 0, partial, tl, ntl);
+            draw_batch(gs, &v, r, b, st, &pass_budget, cls == 2 ? decal_zbias(&r->materials[b->material]) : 0, partial, NULL, 0);
             g_fade_a = 1.0f; g_fade_b = 0.0f;
             if (cls == 1) st->w_tris_atest += before - pass_budget;
             if (cls == 2) st->w_tris_decal += before - pass_budget;
@@ -1956,7 +1968,7 @@ void scene_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
             continue;
         }
 
-        CV cv[4];
+        CV cv[MAX_POLY], tmp[MAX_POLY];
         const float W = (float)g_tex[q->tex].Width, H = (float)g_tex[q->tex].Height;
         const float uvs[4][2] = { {0, 0}, {W, 0}, {W, H}, {0, H} };
         float zmin = 1e9f;
@@ -1971,13 +1983,8 @@ void scene_draw(GSGLOBAL *gs, const Camera *c, SceneStats *st)
         }
 
         /* Quad vertex order is (s0,t0)(s1,t0)(s1,t1)(s0,t1): map UV by the same corners. */
-        CV a[MAX_POLY], b[MAX_POLY];
         int n = 4;
-        memcpy(a, cv, sizeof cv);
-        for (int plane = 0; plane < 5 && n > 0; plane++) {
-            n = clip_plane(a, n, b, plane, &v);
-            memcpy(a, b, sizeof(CV) * (size_t)n);
-        }
+        CV *a = clip_polygon(cv, tmp, &n, 31u, v.gx, v.gy);
         if (n < 3) {
             st->culled_quads++;
             continue;

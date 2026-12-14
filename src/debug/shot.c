@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "debug/shot.h"
+#include "debug/bench.h"
 
 #include <screenshot.h>
 #include <stdio.h>
@@ -50,11 +51,14 @@ void shot_camera(Camera *c)
     c->z = p[1] * 0.0254f;
     c->yaw = 1.5707963f - p[3] * 0.017453292f;
     c->pitch = -p[4] * 0.017453292f;
+#ifdef COD4PS2_DEV
+    bench_turn(&c->yaw, &c->pitch);
+#endif
 }
 
 void shot_after_flip(GSGLOBAL *gs)
 {
-    if (g_at >= g_n || ++g_frames < SHOT_SETTLE) return;
+    if (g_at >= g_n || (!bench_replay_end() && ++g_frames < SHOT_SETTLE)) return;
     char path[160];
     snprintf(path, sizeof path, "%scod4ps2/shot%02u.tga", fs_root(), g_at);
     /* the buffer just shown is the one that is no longer being drawn into */

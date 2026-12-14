@@ -19,8 +19,11 @@ $cl10 = 'cl /nologo /std:c11 /O2 /W4 /D_CRT_SECURE_NO_WARNINGS /Isrc tests\netwo
 $cl11 = 'cl /nologo /std:c11 /O2 /W4 /D_CRT_SECURE_NO_WARNINGS /Isrc tests\network\test_progress.c src\ui\progress.c src\ui\profile.c /Fobuild\native\progress\ /Fe:build\native\test_progress.exe'
 $cl12 = 'cl /nologo /std:c11 /O2 /W4 /D_CRT_SECURE_NO_WARNINGS /Isrc tests\assets\test_strip.c src\renderer\strip.c src\renderer\rms.c src\filesystem\pak.c src\core\crc32.c /Fobuild\native\strip\ /Fe:build\native\test_strip.exe'
 $cl13 = 'cl /nologo /std:c11 /O2 /W4 /D_CRT_SECURE_NO_WARNINGS /Isrc tests\assets\test_viewfeel.c src\sim\viewfeel.c /Fobuild\native\feel\ /Fe:build\native\test_viewfeel.exe'
-& $env:ComSpec /c "`"$vc`" >nul 2>&1 && $cl1 && $cl2 && $cl3 && $cl4 && $cl5 && $cl6 && $cl7 && $cl8 && $cl9 && $cl10 && $cl11 && $cl12 && $cl13"
+$cl14 = 'cl /nologo /std:c11 /O2 /W4 /Isrc tests\assets\test_frame.c /Fobuild\native\test_frame.obj /Fe:build\native\test_frame.exe'
+& $env:ComSpec /c "`"$vc`" >nul 2>&1 && $cl1 && $cl2 && $cl3 && $cl4 && $cl5 && $cl6 && $cl7 && $cl8 && $cl9 && $cl10 && $cl11 && $cl12 && $cl13 && $cl14"
 if ($LASTEXITCODE -ne 0) { throw 'compile failed' }
+& "$root\build\native\test_frame.exe"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & "$root\build\native\test_clp.exe" "$root\build\data\maps\mp_shipment.pak" "$root\build\data\maps\mp_shipment.points" "$root\build\data\maps\mp_shipment.traces"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & "$root\build\native\test_pm.exe" "$root\build\data\maps\mp_shipment.pak"

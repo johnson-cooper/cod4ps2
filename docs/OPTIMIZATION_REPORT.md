@@ -1,5 +1,9 @@
 # Optimization report
 
+## 2026-12-13, lossless sort and packet test
+
+Across 20 PCSX2 spawn poses, mean unpadded work fell from 17.046 to 16.943 ms with sort changes. The additional compact packet experiment reached 16.888 ms and regressed against the sort alone in two views. Mean presentation intervals were unchanged. See [per-map comparisons](HARDWARE_BENCHMARKS.md) and [VIF1 ownership](VU1_OPTIMIZATION.md). No console validation.
+
 Living report of the hardware-optimization initiative (started 2026-12-09, baseline `a9cc410`, release 0.0.7).
 Rule for this file: every figure carries its origin. **PCSX2** = emulator (EE cycle counts from COP0 Count; the emulator models no
 data cache, no VU1/GIF/GS timing); **host** = measured on the PC; **theory** = counted or derived from source, not timed;

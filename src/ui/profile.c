@@ -131,7 +131,7 @@ void profile_defaults(Profile *p)
     p->bilinear = 1;   /* world texture filtering */
     p->auto_detail = 1;
     p->view_motion = 1;
-    p->vu1_program = 2;
+    p->vu1_program = COD4PS2_VU1_DEFAULT;
     p->perf_cap = 1;
     p->perf_react = 5;
     p->perf_cut = 5;
@@ -168,7 +168,7 @@ static const struct { const char *name; size_t at; int lo, hi; } OPTIONS[] = {
     { "auto_detail", offsetof(Profile, auto_detail), 0, 1 },
     { "half_checks", offsetof(Profile, half_checks), 0, 1 },
     { "view_motion", offsetof(Profile, view_motion), 0, 1 },
-    { "vu1_program", offsetof(Profile, vu1_program), 0, 2 },
+    { "vu1_program", offsetof(Profile, vu1_program), 0, 3 },
     { "perf_cap", offsetof(Profile, perf_cap), 0, 1 },
     { "perf_react", offsetof(Profile, perf_react), 0, 10 },
     { "perf_cut", offsetof(Profile, perf_cut), 1, 10 },

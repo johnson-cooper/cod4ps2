@@ -132,8 +132,19 @@ pub const INFO_SIZE: usize = 48;
 pub const PALETTE_BYTES: usize = 1024;
 pub const TEX_ALIGN: usize = 64;
 
-/// Spatial batch cell edge in world units.
-pub const CELL: f32 = 128.0;
+/// Spatial batch cell edge of solid surfaces, in world units. A large cell means fewer batches, and the PS2 pays for every
+/// batch; it still culls inside a batch, cluster by cluster.
+pub const SOLID_CELL: f32 = 384.0;
+/// Cell edge of cut-outs, blended surfaces and decals. It stays small: the PS2 sets their draw distance from the number of
+/// their triangles in view, so larger batches would pull it closer and drop far ground layers.
+pub const LAYER_CELL: f32 = 128.0;
+/// A batch stops taking further surfaces at this many vertices: the PS2 keeps a scratch as large as the largest batch.
+const SOFT_BATCH_VERTS: usize = 10000;
+/// (solid, layer) cell edges of this run; COD4PS2_CELL and COD4PS2_LAYER_CELL override them (for experiments).
+fn cells() -> (f32, f32) {
+    let get = |name: &str, or: f32| std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).filter(|c| c.is_finite() && *c >= 16.0).unwrap_or(or);
+    (get("COD4PS2_CELL", SOLID_CELL), get("COD4PS2_LAYER_CELL", LAYER_CELL))
+}
 /// Triangles smaller than this (world units squared) are dropped before quantisation.
 pub const MIN_TRI_AREA: f32 = 0.25;
 /// Carentan's world does not fit the PS2's map memory with the default.
@@ -555,6 +566,8 @@ pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter,
             solid.add([v[0].pos, v[1].pos, v[2].pos], [0, 1, 2].map(|a| -(v[0].normal[a] + v[1].normal[a] + v[2].normal[a])));
         }
     }
+    let (solid_cell, layer_cell) = cells();
+    println!("batch cells: {solid_cell} units, cut-outs and blended {layer_cell}");
     for (si, s) in w.dpvs.surfaces.iter().enumerate() {
         st.surfaces_in += 1;
         st.tris_in += s.tri_count as usize;
@@ -565,12 +578,15 @@ pub fn build(w: &GfxWorld, vfs: Option<&assets::vfs::Vfs>, pack: &mut PakWriter,
             continue;
         };
         let centre = [(s.bounds[0][0] + s.bounds[1][0]) * 0.5, (s.bounds[0][1] + s.bounds[1][1]) * 0.5, (s.bounds[0][2] + s.bounds[1][2]) * 0.5];
-        let cell = [(centre[0] / CELL).floor() as i32, (centre[1] / CELL).floor() as i32, (centre[2] / CELL).floor() as i32];
+        let layer = mats[mi].sort_key >= 9 || !matches!(mats[mi].blend, Blend::Opaque | Blend::Unknown);
+        let edge = if layer { layer_cell } else { solid_cell };
+        let cell = [(centre[0] / edge).floor() as i32, (centre[1] / edge).floor() as i32, (centre[2] / edge).floor() as i32];
         let idx = &w.indices[s.base_index as usize..s.base_index as usize + 3 * s.tri_count as usize];
         let mut seq = 0u32;
         loop {
             let b = batches.entry((mi, cell, seq)).or_insert_with(|| Batch { mat: mi, verts: vec![], lookup: HashMap::new(), tris: vec![], seen: Default::default() });
-            if b.verts.len() + 3 * s.tri_count as usize <= MAX_BATCH_VERTS { break; }
+            let more = b.verts.len() + 3 * s.tri_count as usize;
+            if more <= MAX_BATCH_VERTS && (b.verts.is_empty() || more <= SOFT_BATCH_VERTS) { break; }
             seq += 1;
         }
         let b = batches.get_mut(&(mi, cell, seq)).unwrap();

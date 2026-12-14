@@ -22,6 +22,11 @@ enum {  /* mp/playerStatsTable.csv */
     STAT_HEADSHOTS = 2308, STAT_TIME = 2314, STAT_WINS = 2316, STAT_LOSSES = 2317, STAT_TIES = 2318, STAT_HITS = 2322, STAT_SHOTS = 2324,
 };
 
+/* The VU1 PROGRAM of a new profile: PIPE 3. -DCOD4PS2_VU1_DEFAULT=2 builds one that starts with PIPE 2, to compare them. */
+#ifndef COD4PS2_VU1_DEFAULT
+#define COD4PS2_VU1_DEFAULT 3
+#endif
+
 typedef struct {
     struct { uint16_t index; int32_t value; } stat[PROFILE_STATS];
     unsigned n;
@@ -47,7 +52,7 @@ typedef struct {
     int players_detailed;   /* 0 balanced: a 900-triangle body from 3 m, the full one only closer; 1 the full body out to 7 m */
     int auto_detail;        /* 1 props and decals give up some detail while the frame is slow; 0 they never do */
     int view_motion;        /* 1 the scope sways (L3 holds the breath) and the view bobs as in the original; 0 the view stays still */
-    int vu1_program;        /* the world's VU1 program: 0 original strip program, 1 pipelined (revision 1), 2 pipelined (revision 2, default) */
+    int vu1_program;        /* the world's VU1 program: 0 original strip program, 1 pipelined (revision 1), 2 pipelined (revision 2), 3 one software-pipelined pass (default) */
     /* performance sliders (OPTIONS > PERFORMANCE), saved; the defaults are the tested behaviour */
     int perf_cap;           /* 0/1 the per view triangle cap (default on); off leaves the solid world unlimited by frame time */
     int perf_react;         /* 0..10 how early the world gives up detail: 0 only once a frame misses 33 ms, 5 at 29 ms, 10 at 25 ms */

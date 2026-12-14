@@ -1,5 +1,55 @@
 # Performance
 
+## Verification of the merged work (2026-12-13, PCSX2 strict setup, not hardware)
+
+Developer ELFs with the triangle cap off: the branch point, the merged code with PIPE 2 and with PIPE 3. CPU work in ms. "Combat" is `stress.txt` `17 6 3 4 4`; for its "before" column the bench's combat load was patched onto the branch point.
+
+| View | Before | PIPE 2 | PIPE 3 | Combat before | Combat PIPE 2 | Combat PIPE 3 |
+|---|---:|---:|---:|---:|---:|---:|
+| Countdown a | 25.70 | 23.72 | 22.00 | 54.67 | 38.92 | 38.44 |
+| Countdown b | 22.54 | 21.51 | 20.61 | 50.53 | 31.50 | 31.61 |
+| Countdown c | 22.40 | 20.91 | 18.39 | 45.54 | 35.42 | 33.31 |
+| Countdown d | 21.64 | 20.67 | 18.06 | 38.07 | 29.12 | 27.40 |
+| Countdown e | 18.98 | 18.08 | 17.05 | 46.58 | 32.49 | 32.39 |
+| Showdown | 20.40 | 19.47 | 18.68 | | | |
+| Backlot | 24.35 | 22.48 | 21.33 | | | |
+| Pipeline | 21.20 | 19.45 | 18.58 | | | |
+| Bloc | 21.51 | 20.55 | 19.29 | | | |
+| Crossfire | 13.24 | 12.42 | 11.74 | | | |
+| Crash | 15.28 | 14.61 | 13.81 | | | |
+| Shipment | 6.58 | 5.92 | 5.56 | 33.28 | 22.78 | 21.88 |
+
+The twelve plain views are byte-identical across all three. Under the combat load the two merged builds differ from the old code by a few weapon edge pixels (at most one colour step, VU0 rounding) and, on some views, in the other players' muzzle flashes, whose shape is seeded from the cycle counter. 600-frame turns on Countdown a and c and on Shipment have the same `turn_hash` and `draw_hash` in all three, with no VU1 stop; mean work there went 10.25 / 9.16 / 3.76 (before), 9.66 / 8.71 / 3.58 (PIPE 2), 8.85 / 7.78 / 3.12 (PIPE 3). The branch point filled its 16,000 chain tags on the Countdown a turn; the merged peak is 22,431 of 32,000.
+
+## EE world path: chain buffer, split size, player watch (2026-12-13, PCSX2 strict setup)
+
+Changes: 32,000 chain tags instead of 16,000; opaque pieces of 300 entries instead of 1500, with VU1 polled every fourth batch; a batch with the same unfaded material as the one before skips the GS state comparison; prop and batch "is it in front of a player" tests start from precomputed per-player boxes. Developer ELF, triangle cap off. All twelve images are identical to the baseline's.
+
+| CPU work, ms | Before | After |
+|---|---:|---:|
+| Countdown a | 25.70 | 23.77 |
+| Countdown b | 22.54 | 21.51 |
+| Countdown c | 22.40 | 20.91 |
+| Countdown d | 21.64 | 20.67 |
+| Countdown e | 18.98 | 18.07 |
+| Showdown | 20.40 | 19.47 |
+| Backlot | 24.36 | 22.49 |
+| Pipeline | 21.17 | 19.44 |
+| Bloc | 21.51 | 20.54 |
+| Crossfire | 13.24 | 12.42 |
+| Crash | 15.28 | 14.61 |
+| Shipment | 6.58 | 5.91 |
+
+600-frame turns on Countdown: at pose a, p95 work 26.5 to 24.4 ms and frames over 25 ms 67 to 18; at pose d, p95 20.5 to 19.8 ms. Draw hashes match, no VU1 stop.
+
+With 17 stand-in players placed ahead of the camera (temporary code, not committed), prop time fell from 4.55 to 0.86 ms on Countdown a, 6.99 to 1.34 on Backlot and 4.81 to 1.22 on Crossfire (2.7 to 7.0 ms before and 0.7 to 1.3 after over eight views), with identical images before and after.
+
+Tried and dropped: testing each batch's box once so that its clusters could skip the view and guard band tests. Building the box cost more than it saved (chain building on Countdown b 10.95 ms with it, 10.21 without). Not tried: a VU0 cluster test (PCSX2 does not model the pipeline stalls that decide whether it pays) and one chain for all three passes (only the opaque to cut-out wait could go, and it needs new ordering between VU1 and the EE's triangles). Console behaviour is unverified; the smaller pieces make more, shorter chains.
+
+## Current profile, 2026-12-13
+
+[Benchmark procedure and results](HARDWARE_BENCHMARKS.md) cover fixed, adaptive, turn, live, record and replay captures, including percentile definitions, timing overlap and limits. The 60-frame TIMING panel and NO PIXELS still freeze scene_frame_time. The default sort reuses memory and avoids copies. The EE clip path reuses plane masks, stores XYZ in batch scratch and rejects groups of 16 prop triangles when the scalar tests would skip them all. See [prop measurements](HARDWARE_BENCHMARKS.md#prop-clipping-and-view-constants). After at least six long flips in a 60-flip window, a late final flip requests a two-field hold. A clean ending requires another late flip before the consecutive clean count reaches 15. Release requires 120 consecutive frames below two thirds of a field in unpadded work. See [pacing tests and capture instructions](HARDWARE_BENCHMARKS.md#recovered-bursts-and-renderer-replay). [Compact VIF tags](VU1_OPTIMIZATION.md) are experimental.
+
 Map view (PCSX2 only, 2026-12-06): mp_shipment mesh (53 956 tris in the pack) through the CPU path (EE transform + clip + gsKit flat triangles, no textures), spawn-point tour.
 With the per-frame budget at 3 000 triangles, 1.6-2.1 k triangles are actually submitted and PCSX2 stays at 59.9 fps. Raising the budget to 8 000 (3-6 k submitted)
 drops PCSX2 to 30 fps. These are emulator numbers: PCSX2 does not model the EE/GS timing faithfully, so they only show the CPU path is the limit, not what hardware does.
@@ -112,3 +162,97 @@ Per-batch EE cycles in `vu1w_add_batch`, measured with COP0 Count in PCSX2 on a 
 Result (PCSX2, mp_crossfire tour windows, same batch counts within 3%): chain time per batch 5.2 us before, 3.5 us after (world pass 17.8 -> 15.6 ms in the busiest window; chain 7.5 -> 5.1 ms for about 1,450 batches). `compare_shots.py` on three fixed poses of mp_crossfire and three of mp_strike: 0 differing pixels. No console number exists for this change.
 
 A variant that wrote each qword with one `sq` (PCSX2 showed `VU1 STOP` on the first chain) was dropped; GCC would not emit `sq` for 128-bit copies by itself, and it is not known whether the stop is a PCSX2 limitation or a real bug, so the two-doubleword form stays.
+
+## EE clip path: tight clusters and world clip boxes (2026-12-13, PCSX2 only)
+
+On the Showdown view from a console photo (view.txt `-704.7 421.3 149.6 -20 7`) the clip path transformed 32,359 vertices to clip 120 triangles.
+Two changes: triangles of one facing direction are now ordered along a Morton curve before being cut into clusters of 32, and each cluster
+(and each 16-triangle group of an unclustered world batch) has an exact box that is tested before its vertices are transformed.
+
+| Showdown view | Before | After |
+|---|---:|---:|
+| Clip, ms | 22.87 | 10.87 |
+| CPU work, ms | 33.09 | 19.66 |
+| Vertices sent to VU1 | 106,791 | 81,103 |
+
+Six other fixed views gain 0.1 to 1.0 ms of work. With the triangle cap disabled, old and new images are identical on Showdown, Shipment and
+Crossfire and Crash, and differ by at most 15 pixels on Backlot, Pipeline and Bloc (draw order). With the cap active the old build faded
+distant batches on Showdown because it was slow. Backlot loads about 0.6 s longer (the sort). Console timing is unverified.
+
+## Split submission and list building (2026-12-13, PCSX2 only)
+
+Measured with a stricter emulator setup than earlier sections (software GS, MTVU off, Instant VU1 off, INTC and wait-loop hacks off), so these
+figures do not compare with them. With Instant VU1 and MTVU on, the VU1 wait was hidden. Cache misses and GS fill are still not modelled.
+
+The opaque pass is now handed to VU1 in pieces of at least 1500 chain entries whenever VU1 is idle (`COD4PS2_SPLIT_TAGS`, 0 turns it off; 300 since the EE world path section at the top).
+The EE's own opaque triangles are drawn between two pieces behind re-queued GS state. Also: the sort reads its digit directly, the cluster
+camera transform is inline, cluster runs are counted without a divide, and `vu1w_add_batch` is compiled with unrolled setup loops.
+
+| CPU work, ms | Start of round | Split | Split and list building |
+|---|---:|---:|---:|
+| Backlot | 36.76 | 26.05 | 24.80 |
+| Pipeline | 32.33 | 22.55 | 21.51 |
+| Bloc | 29.99 | 23.31 | 21.67 |
+| Showdown | 26.87 | 20.62 | 20.15 |
+| Crash | 19.06 | 16.10 | 15.07 |
+| Crossfire | 18.21 | 14.12 | 13.15 |
+| Shipment | 7.95 | 6.85 | 6.49 |
+
+With the triangle cap disabled, split and one-piece submission give identical images on Backlot, Pipeline, Bloc and Shipment and differ by
+1 to 7 pixels elsewhere. A 600-frame turn on Backlot went from 108 three-field frames to none. Console behaviour is unverified, above all
+the PATH1/PATH3 ordering that the split depends on.
+
+## Countdown worst views (2026-12-13, PCSX2 strict setup)
+
+Console report: lowest about 22 FPS on Countdown. A double turn from 14 spawn points put the heaviest frames near these view.txt poses:
+a `-2422 222 96 6 4.2`, b `2448 -253.5 105 126 24.7`, c `-109 -1324.2 81 87 -2.1`, d `-784 3032 56 300 -20.7`, e `-1816 -656 67.7 54 24.7`.
+
+The cluster test now works from a local copy of the view and needs no square roots. Neighbouring clusters that fit one 72-vertex run share it.
+
+| CPU work, ms | a | b | c | d | e |
+|---|---:|---:|---:|---:|---:|
+| Before | 26.14 | 23.17 | 23.35 | 22.08 | 20.14 |
+| After | 25.69 | 22.49 | 22.38 | 21.69 | 18.89 |
+
+Runs fell about 24%. Images match on a, b, d, e and the seven views of the other maps; c differs in one pixel by 8 levels. On view a the
+remaining costs are list building 11.5 ms, VU1 wait 4.6, clipping 3.4 and culling 1.9.
+
+## Player bodies and first-person weapon (2026-12-13, PCSX2 strict setup)
+
+Bodies are written straight into the gsKit queue as a REGLIST (24 bytes a vertex, was 48 copied twice). The weapon is transformed on VU0
+into one of two ready packets that the queue reaches with a DMA REF tag, so an unchanged weapon is not copied again.
+Combat load `17 6 3 4 4` (see TESTING_PCSX2.md), Countdown view a:
+
+| EE ms | before | after |
+|---|---:|---:|
+| 17 player bodies (of which vertex transform 5.8 / 5.7) | 12.26 | 8.10 |
+| AK-47 firing (rebuilt every frame) | 7.16 | 5.17 |
+| AK-47 at rest | 1.08 | 0.01 |
+
+On the FPU (`-DVM_VU0=0`) the firing weapon takes 5.50 ms, so VU0 is a small part of the gain. Screenshots: bodies identical to the old
+path; the weapon in nine poses (rest, reload, aim, sprint, swing, near clip, reflex lens, scope) identical with `VM_VU0=0`, at most 4
+pixels by at most 8 levels on VU0. Comparing old and new needs the body muzzle flash seed (`ee_cycles()`) pinned, and the same GS batch
+boundaries: PCSX2's software renderer changes a few hundred edge pixels when only the batch size changes.
+
+Same load, total CPU work: Countdown a-e 50.24/36.95/45.53/33.70/41.48 to 44.11/33.28/39.59/30.83/35.46 ms, Backlot 46.94 to 43.29,
+Crash 35.63 to 31.00, Shipment 30.13 to 24.60. A 600-frame turn on view a: mean frame 37.8 to 33.0 ms, frames of four or more fields 43 to
+0, no VU1 faults. Without the combat load the twelve standard views are unchanged in image and time.
+
+## Merged code with 384-unit map packs (2026-12-13, PCSX2 only)
+
+CPU work in ms, developer build with the adaptive detail cap off. "Old" is the branch before this round with 128-unit packs.
+Combat is the bench's `stress.txt` line `17 6 3 4 4` (no old-pack figure repeated here: see the verification table above).
+
+| View | Old | PIPE 2 | PIPE 3 | Combat, PIPE 2 | Combat, PIPE 3 |
+|---|---:|---:|---:|---:|---:|
+| Countdown a | 25.7 | 22.0 | 18.6 | 37.0 | 35.0 |
+| Countdown b | 22.5 | 18.2 | 16.9 | 27.8 | 27.8 |
+| Countdown c | 22.4 | 19.5 | 15.0 | 33.8 | 29.9 |
+| Countdown d | 21.6 | 21.2 | 17.2 | 29.6 | 26.5 |
+| Countdown e | 19.0 | 17.3 | 14.7 | 31.6 | 30.1 |
+| Backlot | 24.4 | 23.1 | 19.1 | | |
+| Shipment | 6.6 | 5.5 | 4.7 | 22.4 | 20.9 |
+
+Images differ from the old packs as expected (geometry the 1900-batch cap dropped is drawn again; batch order changed).
+These figures are PCSX2's. The maintainer then ran PIPE 3 with these packs on a console and reported 30+ FPS on heavy
+maps (no figures recorded).

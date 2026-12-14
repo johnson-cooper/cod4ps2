@@ -48,6 +48,7 @@ targets:
       - src/debug/overlay.c
       - src/debug/shot.c
       - src/debug/perf.c
+      - src/debug/bench.c
     include_dirs:
       - src
     libs:

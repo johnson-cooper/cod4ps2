@@ -9,12 +9,15 @@
 #include <string.h>
 
 #include "collision/clp.h"
+#include "collision/clp_trace.h"
 
 #define NEVER 1.0e30f
 #define TR_EPS 0.125f
 #define PARALLEL_EPS (1.0f / 2097152.0f)
 #define WALKABLE_NORMAL_Z 0.7f
 #define MAX_TEST_LEAFS 1024
+#define SIGHT_BRUSHES 65535u      /* brush numbers are kept in 16 bits, as the tree's lists have them */
+#define SIGHT_TRI 0x80000000u     /* a sight hint that names a terrain triangle */
 
 typedef struct {
     int32_t contents;
@@ -23,6 +26,8 @@ typedef struct {
     float bounds[2][3];
     int is_point, axial_cull_only;
     float radius, offset_z, radius_offset[3], bounding_radius;
+    int any_hit;        /* a sight line: the first hit ends the trace (fraction is then forced to 0) */
+    uint32_t hit;       /* any_hit: what was hit, as a sight hint (brush index, or SIGHT_TRI | triangle) */
 } Tw;
 
 static float dot3(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
@@ -32,6 +37,8 @@ static float fmaxf2(float a, float b) { return a > b ? a : b; }
 static void tw_init(Tw *tw, const float start[3], const float end[3], const float mins[3], const float maxs[3], int32_t contents)
 {
     tw->contents = contents;
+    tw->any_hit = 0;
+    tw->hit = CLP_NO_HINT;
     for (int i = 0; i < 3; i++) {
         float offset = (mins[i] + maxs[i]) * 0.5f;
         tw->size[i] = maxs[i] - offset;
@@ -428,7 +435,7 @@ static void trace_capsule_triangle(const Clp *c, const Tw *tw, uint32_t tri, Clp
     }
 }
 
-static void trace_aabb_r(const Clp *c, const Tw *tw, uint32_t tree, ClpTrace *trace)
+static void trace_aabb_r(const Clp *c, Tw *tw, uint32_t tree, ClpTrace *trace)
 {
     const ClpAabbTree *t = &c->aabb_trees[tree];
     if (cull_box(tw, v3(t->origin), v3(t->half))) return;
@@ -439,7 +446,14 @@ static void trace_aabb_r(const Clp *c, const Tw *tw, uint32_t tree, ClpTrace *tr
     const ClpPartition *part = &c->partitions[t->index];
     uint32_t first = (uint32_t)part->first_tri;
     if (tw->is_point) {
-        for (uint32_t tri = first; tri < first + part->tri_count; tri++) trace_point_triangle(c, tw, tri, trace);
+        for (uint32_t tri = first; tri < first + part->tri_count; tri++) {
+            trace_point_triangle(c, tw, tri, trace);
+            if (tw->any_hit && trace->fraction < 1.0f) {
+                if (tw->hit == CLP_NO_HINT) tw->hit = SIGHT_TRI | tri;
+                trace->fraction = 0.0f;
+                break;
+            }
+        }
         return;
     }
     for (uint32_t tri = first; tri < first + part->tri_count; tri++) trace_capsule_triangle(c, tw, tri, trace);
@@ -449,7 +463,7 @@ static void trace_aabb_r(const Clp *c, const Tw *tw, uint32_t tree, ClpTrace *tr
     }
 }
 
-static void trace_aabb_tree(const Clp *c, const Tw *tw, uint32_t tree, ClpTrace *trace)
+static void trace_aabb_tree(const Clp *c, Tw *tw, uint32_t tree, ClpTrace *trace)
 {
     clp_stat[3]++;
     const ClpAabbTree *t = &c->aabb_trees[tree];
@@ -696,7 +710,7 @@ static void trace_brush(const Clp *c, const Tw *tw, const ClpBrush *brush, ClpTr
     trace->walkable = 0;
 }
 
-static void trace_lb_r(const Clp *c, const Tw *tw, uint32_t node, const float p1_in[4], const float p2[4], ClpTrace *trace)
+static void trace_lb_r(const Clp *c, Tw *tw, uint32_t node, const float p1_in[4], const float p2[4], ClpTrace *trace)
 {
     float p1[4];
     memcpy(p1, p1_in, sizeof p1);   /* by value, as in the original: the split below advances the local copy */
@@ -710,7 +724,14 @@ static void trace_lb_r(const Clp *c, const Tw *tw, uint32_t node, const float p1
                     uint32_t bi = c->lb_list[n->a.u + k];
                     if (bi >= c->n_brushes) continue;
                     const ClpBrush *brush = &c->brushes[bi];
-                    if (tw->contents & brush->contents) trace_brush(c, tw, brush, trace);
+                    if (tw->contents & brush->contents) {
+                        trace_brush(c, tw, brush, trace);
+                        if (tw->any_hit && trace->fraction < 1.0f) {
+                            if (tw->hit == CLP_NO_HINT && trace->fraction > 0.0f) tw->hit = bi;
+                            trace->fraction = 0.0f;
+                            return;
+                        }
+                    }
                 }
             }
             return;
@@ -740,7 +761,7 @@ static void trace_lb_r(const Clp *c, const Tw *tw, uint32_t node, const float p1
     }
 }
 
-static int trace_leaf_brush_nodes(const Clp *c, const Tw *tw, const ClpLeaf *leaf, ClpTrace *trace)
+static int trace_leaf_brush_nodes(const Clp *c, Tw *tw, const ClpLeaf *leaf, ClpTrace *trace)
 {
     if (leaf->leaf_brush_node <= 0) return 0;
     float lo[3], hi[3];
@@ -752,7 +773,7 @@ static int trace_leaf_brush_nodes(const Clp *c, const Tw *tw, const ClpLeaf *lea
     return trace->fraction == 0.0f;
 }
 
-static void trace_leaf(const Clp *c, const Tw *tw, const ClpLeaf *leaf, ClpTrace *trace)
+static void trace_leaf(const Clp *c, Tw *tw, const ClpLeaf *leaf, ClpTrace *trace)
 {
     if (trace->fraction == 0.0f) return;
     if ((tw->contents & leaf->brush_contents) && trace_leaf_brush_nodes(c, tw, leaf, trace)) return;
@@ -763,7 +784,7 @@ static void trace_leaf(const Clp *c, const Tw *tw, const ClpLeaf *leaf, ClpTrace
     }
 }
 
-static void trace_tree_r(const Clp *c, const Tw *tw, int32_t num, const float p1_in[4], const float p2[4], ClpTrace *trace)
+static void trace_tree_r(const Clp *c, Tw *tw, int32_t num, const float p1_in[4], const float p2[4], ClpTrace *trace)
 {
     float p1[4];
     memcpy(p1, p1_in, sizeof p1);
@@ -931,4 +952,111 @@ void clp_box_trace(const Clp *c, ClpTrace *trace, const float start[3], const fl
     }
     if (!trace->walkable && !trace->start_solid)
         trace->walkable = trace->normal[2] >= WALKABLE_NORMAL_Z;
+}
+
+/* ---- sight lines ---- */
+
+static int brush_contains(const Clp *c, const ClpBrush *brush, const float p[3])
+{
+    for (int i = 0; i < 3; i++)
+        if (p[i] < brush->mins[i] || p[i] > brush->maxs[i]) return 0;
+    const uint32_t first = brush->sides == CLP_NONE ? 0 : brush->sides;
+    for (uint32_t i = 0; i < brush->num_sides; i++) {
+        float n[3], pd; int kind;
+        plane_of(c, c->brush_sides[first + i].plane, n, &pd, &kind);
+        if (dot3(p, n) - pd > 0.0f) return 0;
+    }
+    return 1;
+}
+
+/* Not asked of the tree: a few brushes reach past the leaves that list them, and the whole trace finds those from
+ * further along the line. So the brushes near the eye are gathered from the whole list, again only when it has moved. */
+#define SIGHT_REACH 32.0f
+
+/* Marks the brushes the world tree lists. The list of all brushes also has those of the submodels (triggers,
+ * doors), which no trace of the world sees. */
+static void mark_world(const Clp *c, uint32_t node, uint8_t *bits)
+{
+    for (;;) {
+        const ClpLbNode *n = &c->lb_nodes[node];
+        if (n->kind == 1) {
+            for (int k = 0; k < n->count; k++) {
+                const uint32_t bi = c->lb_list[n->a.u + (uint32_t)k];
+                if (bi < c->n_brushes && bi < SIGHT_BRUSHES) bits[bi >> 3] |= (uint8_t)(1u << (bi & 7u));
+            }
+            return;
+        }
+        if (n->count < 0) mark_world(c, node + 1, bits);
+        mark_world(c, node + n->c[0], bits);
+        node += n->c[1];
+    }
+}
+
+int clp_sight_clear(const Clp *c, ClpSight *s, const float p[3], int32_t mask)
+{
+    if (s->brushes != c->brushes) {   /* once a map */
+        memset(s->world, 0, sizeof s->world);
+        for (uint32_t i = 0; i < c->n_leafs; i++)
+            if (c->leafs[i].leaf_brush_node > 0) mark_world(c, (uint32_t)c->leafs[i].leaf_brush_node, s->world);
+        /* A plain box round most spawns is the one round the whole level: players stand inside it, so it is not solid.
+         * Only leaves outside the level list it, which lines inside never reach. */
+        for (uint32_t i = 0; i < c->n_brushes && i < SIGHT_BRUSHES; i++) {
+            if (c->brushes[i].num_sides) continue;
+            uint32_t in = 0;
+            for (uint32_t k = 0; k < c->n_spawns; k++) in += (uint32_t)brush_contains(c, &c->brushes[i], c->spawns[k].origin);
+            if (in * 2u > c->n_spawns) s->world[i >> 3] &= (uint8_t)~(1u << (i & 7u));
+        }
+    }
+    if (s->brushes != c->brushes || s->mask != mask || fabsf(p[0] - s->at[0]) > SIGHT_REACH || fabsf(p[1] - s->at[1]) > SIGHT_REACH ||
+        fabsf(p[2] - s->at[2]) > SIGHT_REACH) {
+        s->brushes = c->brushes;
+        s->mask = mask;
+        s->n = 0;
+        for (int a = 0; a < 3; a++) s->at[a] = p[a];
+        for (uint32_t i = 0; i < c->n_brushes && i < SIGHT_BRUSHES && s->n <= CLP_SIGHT_NEAR; i++) {
+            const ClpBrush *b = &c->brushes[i];
+            if (!(s->world[i >> 3] & (1u << (i & 7u))) || !(mask & b->contents) || b->mins[0] > p[0] + SIGHT_REACH || b->maxs[0] < p[0] - SIGHT_REACH ||
+                b->mins[1] > p[1] + SIGHT_REACH || b->maxs[1] < p[1] - SIGHT_REACH ||
+                b->mins[2] > p[2] + SIGHT_REACH || b->maxs[2] < p[2] - SIGHT_REACH) continue;
+            if (s->n < CLP_SIGHT_NEAR) s->list[s->n] = (uint16_t)i;
+            s->n++;
+        }
+    }
+    if (s->n > CLP_SIGHT_NEAR) return 0;   /* too many to hold: the whole traces are run from here */
+    for (unsigned i = 0; i < s->n; i++)
+        if (brush_contains(c, &c->brushes[s->list[i]], p)) return 0;
+    return 1;
+}
+
+int clp_sight_blocked(const Clp *c, const float start[3], const float end[3], int32_t mask, int clear, uint32_t *hint, unsigned *walked)
+{
+    static const float zero[3] = { 0.0f, 0.0f, 0.0f };
+    ClpTrace trace;
+    clp_trace_init(&trace);
+    if (c->n_nodes == 0) return 0;
+    Tw tw;
+    tw_init(&tw, start, end, zero, zero, mask);
+    if (!clear || (start[0] == end[0] && start[1] == end[1] && start[2] == end[2])) {   /* the rare cases: the whole trace */
+        if (walked) ++*walked;
+        clp_box_trace(c, &trace, start, end, zero, zero, mask);
+        return trace.fraction < 1.0f && !trace.start_solid;
+    }
+    if (hint && *hint != CLP_NO_HINT) {
+        const uint32_t h = *hint;
+        if (!(h & SIGHT_TRI)) {
+            if (h < c->n_brushes && (mask & c->brushes[h].contents)) trace_brush(c, &tw, &c->brushes[h], &trace);
+        } else if (3u * (h & ~SIGHT_TRI) + 2u < c->n_tri_indices) {
+            trace_point_triangle(c, &tw, h & ~SIGHT_TRI, &trace);
+        }
+        /* fraction 0 would be a hit within the start's epsilon, which the walk may order differently */
+        if (trace.fraction < 1.0f && trace.fraction > 0.0f) return 1;
+        clp_trace_init(&trace);
+    }
+    if (walked) ++*walked;
+    tw.any_hit = 1;
+    float p1[4] = { tw.start[0], tw.start[1], tw.start[2], 0.0f };
+    float p2[4] = { tw.end[0], tw.end[1], tw.end[2], 1.0f };
+    trace_tree_r(c, &tw, 0, p1, p2, &trace);
+    if (hint) *hint = tw.hit;
+    return trace.fraction < 1.0f;
 }

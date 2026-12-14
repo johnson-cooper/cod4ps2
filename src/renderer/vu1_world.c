@@ -5,18 +5,22 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <gsInline.h>
 
 #include "debug/perf.h"
 #include "renderer/strip.h"
+#include "renderer/clip_groups.h"
 #include "renderer/vu1.h"
+#include "renderer/vif_pack.h"
 #include "renderer/vu1_world_code.h"
 #include "renderer/vu1_world_fast_code.h"
 #include "renderer/vu1_world_strip_code.h"
 #include "renderer/vu1_world_pipe_code.h"
 #include "renderer/vu1_world_pipe2_code.h"
+#include "renderer/vu1_world_pipe3_code.h"
 
 #define VU_LIGHT_GAIN 1.8f      /* the converter has no lightmaps yet: textures alone look dark next to the original, so brighten the static light */
 #define T_MAX 24u                /* triangles per VU run (fills one half of the double buffer) */
@@ -24,14 +28,18 @@
 #define CONST_ADDR 900u
 #define MAX_BATCHES_PER_CHAIN 1400u
 #define BLK_QW 17u   /* per batch: 7 QW of GS state (tag + 6 registers) + 10 QW of VU constants */
-#define TAG_CAP 16000u
+#define TAG_CAP 32000u          /* 500 KiB. A heavy view writes about 20,000 a frame: smaller and vu1w_begin waits for VU1 mid-frame */
+
+/* A/B option until the TTE packet layout has also passed console testing. */
+#ifdef COD4PS2_COMPACT_TAGS
+#define TAGS_PER_RUN 4u
+#else
+#define TAGS_PER_RUN 5u
+#endif
 
 typedef struct __attribute__((aligned(16))) { uint32_t w[4]; } QW;
 
-/* One 128-bit store (sq) instead of four 32-bit ones: the chain arrays are written through the uncached accelerated segment, where
- * every store is a bus write that the write-gathering buffer has to merge. GCC does not emit sq for 128-bit integer copies (it
- * splits them into two sd), so the pair of doublewords is combined with PCPYLD and stored with sq by hand. */
-typedef unsigned int u128v __attribute__((mode(TI)));
+/* Keep two doubleword stores. The historical hand-written sq path stalled VIF1. */
 static inline void sq2(void *dst, uint64_t lo, uint64_t hi)
 {
     ((volatile uint64_t *)dst)[0] = lo;
@@ -58,15 +66,29 @@ static int g_uncached;
 static unsigned g_start;                   /* first tag of the chain being built: earlier chains of the frame may still be drawing */
 static int g_skip_same;                    /* leave out GS state equal to the previous batch's */
 static uint64_t g_last_state[6];
+static uint32_t g_last_same;               /* Vu1Mat.same of the previous batch */
 typedef struct { uint64_t w[5]; } RunKey;   /* what 905..909 depend on besides the GS state: prim, zbias | fade_a, fade_b | cx, cy | za | guard_px | near_z */
 static RunKey g_last_key;
 static int g_have_state;
-static int g_pipe_code = 2;                /* strips with a throughput-scheduled program (default 2): 0 = vu1_world_strip.vsm, 1 = vu1_world_pipe.vsm, 2 = vu1_world_pipe2.vsm */
+static int g_pipe_code = 2;                /* strips with a throughput-scheduled program (default 2): 0 = vu1_world_strip.vsm, 1 = vu1_world_pipe.vsm, 2 = vu1_world_pipe2.vsm, 3 = vu1_world_pipe3.vsm */
 static int g_fast_code;                    /* the paired microprogram (vu1_world_fast.vsm) */
 static unsigned g_ntags, g_nblk, g_stat_tris, g_stat_chunks, g_stat_batches, g_pend_tris, g_pend_chunks, g_pend_batches;
 
-static unsigned g_cl_culled, g_cl_seen;   /* clusters looked at / left out, since the last report */
-void vu1w_stats_reset(void) { g_stat_tris = g_stat_chunks = g_stat_batches = 0; }
+static unsigned g_cl_culled, g_cl_seen;
+#ifdef COD4PS2_DEV
+static WorldTraffic g_traffic;
+static unsigned g_payload, g_vertices, g_states;
+const WorldTraffic *vu1w_traffic(void) { return &g_traffic; }
+#endif
+
+void vu1w_stats_reset(void)
+{
+    g_stat_tris = g_stat_chunks = g_stat_batches = 0;
+    g_cl_culled = g_cl_seen = 0;
+#ifdef COD4PS2_DEV
+    memset(&g_traffic, 0, sizeof g_traffic);
+#endif
+}
 unsigned vu1w_stat_tris(void) { return g_stat_tris; }
 unsigned vu1w_stat_chunks(void) { return g_stat_chunks; }
 unsigned vu1w_stat_batches(void) { return g_stat_batches; }
@@ -148,11 +170,11 @@ typedef struct { int16_t c[3]; uint16_t r; int16_t a[3]; uint16_t cosa; int16_t 
 static ClCull *g_clc;              /* NULL: no culling data, the clusters are all sent */
 static uint8_t *g_clnv, *g_clnt;
 static uint16_t *g_ctri;           /* per clustered batch: its triangle numbers in cluster order (a cluster's are consecutive); NULL: not kept */
-static uint32_t *g_cbase;          /* where each batch's list starts in g_ctri */
+static uint32_t *g_cbase;          /* first g_ctri entry for clustered batches, first g_clip_groups box of a plain one */
+/* Exact boxes for the EE's clip path: one per cluster (indexed like g_clnv), then one per CLIP_GROUP_TRIS triangles of each plain batch. */
+static ClipGroup *g_clip_groups;
 #define EE_LIST_CAP 3072u
 static uint16_t g_ee_list[EE_LIST_CAP];   /* the triangles of the last batch added that the EE has to look at (clusters that may cross the near limit or the guard band) */
-static unsigned g_ee_n;
-static int g_ee_ok;
 static uint32_t *g_bcl;            /* per batch: index of its first cluster (n_batches + 1 entries) */
 static uint8_t *g_keep;            /* scratch: which clusters of the batch in hand are sent */
 static unsigned g_max_cl;
@@ -193,6 +215,32 @@ static unsigned dir_key(const float n[3])
 }
 
 #define CL_MISC 54u
+enum { CL_DROPPED = 0, CL_INSIDE, CL_CROSSES };   /* g_keep: not sent; sent and wholly drawn by the VU1; sent and may need the EE */
+/* Position of a triangle along a Morton curve through its batch, so that a run of CL_TRIS triangles of one direction is also a
+ * compact patch: its bounding sphere and clip box are only useful if they are small. Cells are cubes of the longest batch side. */
+static struct { const RmsVert *bv; const uint16_t *ix; float scale[3]; } g_curve;
+static uint32_t curve_code(uint32_t t)
+{
+    uint32_t code = 0;
+    for (unsigned k = 0; k < 3; k++) {
+        const uint32_t sum = (uint32_t)g_curve.bv[g_curve.ix[3 * t]].p[k] + g_curve.bv[g_curve.ix[3 * t + 1]].p[k] + g_curve.bv[g_curve.ix[3 * t + 2]].p[k];
+        uint32_t v = (uint32_t)((float)sum * g_curve.scale[k]) & 1023u;
+        v = (v | (v << 16)) & 0x030000FFu;   /* bits to every third position */
+        v = (v | (v << 8)) & 0x0300F00Fu;
+        v = (v | (v << 4)) & 0x030C30C3u;
+        v = (v | (v << 2)) & 0x09249249u;
+        code |= v << k;
+    }
+    return code;
+}
+
+static int curve_cmp(const void *a, const void *b)
+{
+    const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b, cx = curve_code(x), cy = curve_code(y);
+    if (cx != cy) return cx < cy ? -1 : 1;
+    return (x > y) - (x < y);
+}
+
 /* Sorts the batch's triangles into groups (order = triangle numbers, gstart = group starts, gstart[ng] = nt). With order NULL only
  * the number of groups is worked out. */
 static unsigned batch_groups(const Rms *r, const RmsBatch *b, uint8_t *key, uint32_t *order, uint32_t *gstart)
@@ -219,6 +267,14 @@ static unsigned batch_groups(const Rms *r, const RmsBatch *b, uint8_t *key, uint
         const unsigned k = cnt[key[t]] ? key[t] : CL_MISC;
         key[t] = (uint8_t)k;   /* what the group is, for the cone */
         order[at[k]++] = t;
+    }
+    {
+        float longest = 1e-6f;
+        for (int k = 0; k < 3; k++) if (ext[k] > longest) longest = ext[k];
+        g_curve.bv = bv; g_curve.ix = ix;
+        for (int k = 0; k < 3; k++) g_curve.scale[k] = ext[k] / longest * (1023.0f / (3.0f * 65535.0f));
+        for (unsigned k = 0, from = 0; k <= CL_MISC; from += cnt[k], k++)
+            if (cnt[k] > CL_TRIS) qsort(order + from, cnt[k], sizeof order[0], curve_cmp);
     }
     unsigned g = 0, pos = 0;
     for (unsigned k = 0; k <= CL_MISC; k++)
@@ -308,12 +364,103 @@ static inline int cluster_back(const ClCull *c, float rr, float wx, float wy, fl
     if (cosa * aw + k > 0.0f) return 0;
     float t = wx * wx + wy * wy + wz * wz - aw * aw;
     if (t < 0.0f) t = 0.0f;
-    const float sina = sqrtf(1.0f - cosa * cosa);
-    return cosa * aw + sina * sqrtf(t) + k <= 0.0f;
+    /* sin(alpha) sqrt(t) <= -(cosa aw + k), whose right side is not negative here: squared, neither root is needed. */
+    const float m = cosa * aw + k;
+    return (1.0f - cosa * cosa) * t <= m * m;
+}
+
+/* A batch with no cluster list keeps its triangle order and is boxed in groups of CLIP_GROUP_TRIS. */
+static inline int plain_batch(uint32_t bi) { return g_bcl[bi + 1] == g_bcl[bi]; }
+static inline unsigned group_min(const Rms *r, uint32_t bi) { return bi < r->n_world_batches ? CLIP_GROUP_MIN_WORLD : CLIP_GROUP_MIN; }
+
+static void box_tris(ClipGroup *g, const RmsVert *bv, const uint16_t *ix, const uint16_t *tris, unsigned first, unsigned n)
+{
+    *g = (ClipGroup){ {65535,65535,65535}, {0,0,0} };
+    for (unsigned k = 0; k < n; k++) {
+        const unsigned t = tris ? tris[k] : first + k;
+        for (unsigned j = 0; j < 3; j++) clip_group_extend(g, bv[ix[3u * t + j]].p);
+    }
+}
+
+/* After strip scratch is dead, use spare map space for the EE-only clip boxes. A plain batch has no cluster list, so its
+ * g_cbase slot is free. Without room the EE looks at every triangle of the flagged clusters, or at the whole plain batch. */
+static void clip_groups_init(Arena *arena, const Rms *r)
+{
+    if (!g_strips || !g_cbase) return;
+    const uint32_t ncl = g_bcl[r->n_batches];
+    size_t count = ncl;
+    for (uint32_t i = 0; i < r->n_batches; i++) {
+        const unsigned nt = r->batches[i].n_indices / 3u;
+        if (!plain_batch(i) || nt < group_min(r, i)) continue;
+        g_cbase[i] = (uint32_t)count;
+        count += (nt + CLIP_GROUP_TRIS - 1u) / CLIP_GROUP_TRIS;
+    }
+    if (!count || count * sizeof(*g_clip_groups) + 16u > arena->size - arena->used) return;
+    g_clip_groups = arena_alloc(arena, count * sizeof(*g_clip_groups), 16);
+    if (!g_clip_groups) return;
+    for (uint32_t i = 0; i < r->n_batches; i++) {
+        const RmsBatch *b = &r->batches[i];
+        const unsigned nt = b->n_indices / 3u;
+        const RmsVert *bv = r->verts + b->first_vert;
+        const uint16_t *ix = r->indices + b->first_index;
+        if (!plain_batch(i)) {
+            const uint16_t *tris = g_ctri + g_cbase[i];
+            for (uint32_t k = g_bcl[i]; k < g_bcl[i + 1]; k++) {
+                box_tris(&g_clip_groups[k], bv, ix, tris, 0, g_clnt[k]);
+                tris += g_clnt[k];
+            }
+        } else if (nt >= group_min(r, i)) {
+            ClipGroup *g = g_clip_groups + g_cbase[i];
+            for (unsigned first = 0; first < nt; first += CLIP_GROUP_TRIS, g++)
+                box_tris(g, bv, ix, NULL, first, first + CLIP_GROUP_TRIS < nt ? CLIP_GROUP_TRIS : nt - first);
+        }
+    }
+    printf("vu1w: %u clip boxes, %u bytes\n", (unsigned)count, (unsigned)(count * sizeof(*g_clip_groups)));
+}
+
+/* The triangles the EE has to look at, or NULL for the whole batch. For a clustered batch this must follow its vu1w_add_batch,
+ * which marked in g_keep the clusters that may cross the near limit or the guard band; their boxes are tested here with the
+ * same matrix the EE transforms with, so only clusters that really hold a rejected, visible corner are listed. */
+const uint16_t *vu1w_clip_tris(const Rms *r, uint32_t bi, const float m[3][3], const float t[3],
+                               float lx, float ly, float gx, float gy, float near_z, unsigned *n)
+{
+    if (!g_strips || !g_cbase) return NULL;
+    const unsigned nt = r->batches[bi].n_indices / 3u;
+    unsigned used = 0;
+    if (!plain_batch(bi)) {
+        if (!g_ctri) return NULL;
+        const uint16_t *tris = g_ctri + g_cbase[bi];
+        for (uint32_t k = g_bcl[bi], at = 0; k < g_bcl[bi + 1]; k++, at++) {
+            const unsigned count = g_clnt[k];
+            if (g_keep[at] == CL_CROSSES && (!g_clip_groups || clip_group_needed(&g_clip_groups[k], m, t, lx, ly, gx, gy, near_z))) {
+                if (used + count > EE_LIST_CAP) return NULL;
+                for (unsigned j = 0; j < count; j++) g_ee_list[used++] = tris[j];
+            }
+            tris += count;
+        }
+    } else {
+        if (!g_clip_groups || nt < group_min(r, bi)) return NULL;
+        const ClipGroup *g = g_clip_groups + g_cbase[bi];
+        for (unsigned first = 0; first < nt; first += CLIP_GROUP_TRIS, g++) {
+            if (!clip_group_needed(g, m, t, lx, ly, gx, gy, near_z)) continue;
+            const unsigned end = first + CLIP_GROUP_TRIS < nt ? first + CLIP_GROUP_TRIS : nt;
+            if (used + (end - first) > EE_LIST_CAP) return NULL;
+            for (unsigned j = first; j < end; j++) g_ee_list[used++] = (uint16_t)j;
+        }
+        if (used == nt) return NULL;
+    }
+#ifdef COD4PS2_DEV
+    g_traffic.clip_saved += nt - used;
+#endif
+    *n = used;
+    return g_ee_list;
 }
 
 int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
 {
+    /* A new map can fail the optional culling allocation. Never reuse the
+     * previous arena's pointer or size the new scratch from its batches. */
+    g_clc = NULL; g_max_cl = 0; g_clip_groups = NULL;
     g_ctri = NULL; g_cbase = NULL;
     g_strips = g_want_strips && GFX_CLASSIC;   /* the other look lights each face by itself: corners could not be shared */
     g_n_batches = r->n_batches;
@@ -475,6 +622,7 @@ int vu1w_init(GSGLOBAL *gs, Arena *perm, const Rms *r)
             }
         }
     }
+    clip_groups_init(perm, r);
     vu1_flush_cache();   /* also: no cache line of the chain arrays may be left to be written back over uncached writes */
     write_through();
 
@@ -516,12 +664,25 @@ void vu1w_begin(void)
     if (!vu1_busy()) g_ntags = g_nblk = 0;
     g_start = g_ntags;
     g_have_state = 0;
+    g_last_same = 0;
     g_pend_tris = g_pend_chunks = g_pend_batches = 0;
     const int pipe = g_strips && g_pipe_code;
     const int pipe2 = pipe && g_pipe_code == 2;
-    const uint32_t *code = pipe2 ? vu1_world_pipe2_code : pipe ? vu1_world_pipe_code : g_strips ? vu1_world_strip_code : g_fast_code ? vu1_world_fast_code : vu1_world_code;
-    const unsigned n_instr = (unsigned)(pipe2 ? sizeof vu1_world_pipe2_code : pipe ? sizeof vu1_world_pipe_code : g_strips ? sizeof vu1_world_strip_code : g_fast_code ? sizeof vu1_world_fast_code : sizeof vu1_world_code) / 8u;
-    push(DMATAG((n_instr + 1u) / 2u, DMA_ID_REF, code), VIF_NOP, VIF_MPG(n_instr, 0));
+    const uint32_t *code;
+    unsigned n_instr;
+#define PROGRAM(a) do { code = a; n_instr = (unsigned)sizeof a / 8u; } while (0)
+    if (pipe && g_pipe_code >= 3) PROGRAM(vu1_world_pipe3_code);
+    else if (pipe2) PROGRAM(vu1_world_pipe2_code);
+    else if (pipe) PROGRAM(vu1_world_pipe_code);
+    else if (g_strips) PROGRAM(vu1_world_strip_code);
+    else if (g_fast_code) PROGRAM(vu1_world_fast_code);
+    else PROGRAM(vu1_world_code);
+#undef PROGRAM
+#ifdef COD4PS2_DEV
+    g_payload = (n_instr + 1u) / 2u;
+    g_vertices = g_states = 0;
+#endif
+    g_ntags += vu1_mpg_tags(&g_tags_w[g_ntags], code, n_instr);   /* 3 entries at most; vu1w_begin keeps an eighth of the list free */
     push(DMATAG(0, DMA_ID_CNT, 0), VIF_BASE(0), VIF_OFFSET(BUF_OFFSET));
     push(DMATAG(0, DMA_ID_CNT, 0), VIF_STCYCL(1, 1), VIF_NOP);
 }
@@ -531,7 +692,8 @@ static inline void setv(QW *q, float x, float y, float z, float w)
     sq2(q, (uint64_t)fbits(x) | ((uint64_t)fbits(y) << 32), (uint64_t)fbits(z) | ((uint64_t)fbits(w) << 32));
 }
 
-static void cam_of(const Vu1View *v, const float s[3], float out[3])
+/* Forced inline: it runs for every kept cluster, and a call spills the camera and both vectors to the stack. */
+static inline __attribute__((always_inline)) void cam_of(const Vu1View *v, const float s[3], float out[3])
 {
     float d[3] = { s[0] - v->pos[0], s[1] - v->pos[1], s[2] - v->pos[2] };
     out[0] = d[0] * v->right[0] + d[1] * v->right[1] + d[2] * v->right[2];
@@ -566,15 +728,6 @@ static int g_last_cross = -1;
 int vu1w_last_batch_safe(const Vu1View *v, const RmsBatch *b)
 {
     return g_last_cross < 0 ? vu1w_batch_safe(v, b) : !g_last_cross;
-}
-
-/* The triangles the EE has to look at for the batch just added (those of the clusters that may cross the near limit or the guard band),
- * or NULL when it has to look at the whole batch. */
-const uint16_t *vu1w_ee_tris(unsigned *n)
-{
-    if (!g_ee_ok) return NULL;
-    *n = g_ee_n;
-    return g_ee_list;
 }
 
 static inline void adpair(QW *q, uint64_t data, uint32_t reg)
@@ -627,14 +780,18 @@ static void vstats_batch(const Vu1View *v, const Rms *r, uint32_t bi)
 }
 #endif
 
+/* Runs of a cluster's strip, without a divide: its vertex count fits a byte. */
+_Static_assert(255u <= 4u * STRIP_RUN, "cluster_runs handles at most four runs");
+static inline unsigned cluster_runs(unsigned nv) { return (nv > 0u) + (nv > STRIP_RUN) + (nv > 2u * STRIP_RUN) + (nv > 3u * STRIP_RUN); }
+
 #define TAG(tag_, v0_, v1_) sq2(tw++, (tag_), (uint64_t)(v0_) | ((uint64_t)(v1_) << 32))
+/* Unrolling the three-axis setup loops is worth about 4% of list building (PCSX2); it does not reorder float arithmetic. */
+__attribute__((optimize("O3", "unroll-loops")))
 int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
 {
     const RmsBatch *b = &r->batches[bi];
     const uint32_t ntri = g_tris[bi];
     g_last_cross = -1;
-    g_ee_n = 0;
-    g_ee_ok = 0;
     if (ntri == 0)
         return 1;
 #if VU1_STATS
@@ -653,44 +810,53 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
         clc = g_clc && g_cl_on ? g_clc + g_bcl[bi] : NULL;
         chunks = 0;
         kept_tris = 0;
-        int cross = clc ? 0 : -1, ee_over = 0;
-        unsigned toff = 0;
-        float tx = 0, ty = 0, nx = 0, ny = 0;
-        if (clc) { tx = v->cx / v->fx; ty = v->cy / v->fy; nx = sqrtf(1.0f + tx * tx); ny = sqrtf(1.0f + ty * ty); }
+        int cross = clc ? 0 : -1;
+        /* Local copies: the byte stored per cluster below could alias anything reached through a pointer, so without them the
+         * compiler reads the camera back from memory for every cluster. */
+        const Vu1View view = *v;
+        uint8_t *const keep_out = g_keep;
         for (unsigned k = 0; k < ncl; k++) {
             int keep = 1, ck = 0;
             if (clc && clc[k].r) {
                 const float rr = (float)clc[k].r * 0.01f;
                 const float c[3] = { (float)clc[k].c[0] * 0.05f, (float)clc[k].c[1] * 0.05f, (float)clc[k].c[2] * 0.05f };
-                if (cluster_back(&clc[k], rr, v->pos[0] - c[0], v->pos[1] - c[1], v->pos[2] - c[2])) {
+                if (cluster_back(&clc[k], rr, view.pos[0] - c[0], view.pos[1] - c[1], view.pos[2] - c[2])) {
                     keep = 0;
                 } else {
                     float cc[3];
-                    cam_of(v, c, cc);
-                    if (cc[0] + tx * cc[2] < -rr * nx || -cc[0] + tx * cc[2] < -rr * nx || cc[1] + ty * cc[2] < -rr * ny || -cc[1] + ty * cc[2] < -rr * ny ||
-                        cc[2] + rr < v->near_z) keep = 0;
+                    cam_of(&view, c, cc);
+                    /* For each opposing pair only the smaller signed distance can reject first. */
+                    if (-fabsf(cc[0]) + view.tx * cc[2] < -rr * view.nx ||
+                        -fabsf(cc[1]) + view.ty * cc[2] < -rr * view.ny ||
+                        cc[2] + rr < view.near_z) keep = 0;
                     else {   /* sent: can any of it cross the near limit or the guard band (the box test of vu1w_batch_safe, per cluster)? */
                         const float rs = rr + 0.02f, zf = cc[2] - rs;
-                        if (zf < v->near_z * 1.02f || (fabsf(cc[0]) + rs) * v->fx > v->guard_px * zf * 0.98f ||
-                            (fabsf(cc[1]) + rs) * v->fy > v->guard_px * zf * 0.98f) cross = ck = 1;
+                        if (zf < view.near_z * 1.02f || (fabsf(cc[0]) + rs) * view.fx > view.guard_px * zf * 0.98f ||
+                            (fabsf(cc[1]) + rs) * view.fy > view.guard_px * zf * 0.98f) cross = ck = 1;
+#ifdef COD4PS2_DEV
+                        if (ck) {
+                            if (zf < view.near_z * 1.02f) g_traffic.near_tests++;
+                            else g_traffic.side_tests++;
+                            g_traffic.clip_tests += clnt[k];
+                        }
+#endif
                     }
                 }
-            } else if (clc) cross = ck = 1;   /* no bounds for this one: assume it may cross */
-            if (keep && ck && g_ctri) {
-                if (g_ee_n + clnt[k] > EE_LIST_CAP) ee_over = 1;
-                else for (unsigned j = 0; j < clnt[k]; j++) g_ee_list[g_ee_n++] = g_ctri[g_cbase[bi] + toff + j];
+            } else if (clc) {   /* no bounds for this one: assume it may cross */
+                cross = ck = 1;
+#ifdef COD4PS2_DEV
+                g_traffic.unbounded++;
+#endif
             }
-            toff += clnt[k];
-            g_keep[k] = (uint8_t)keep;
-            if (keep) { chunks += (clnv[k] + STRIP_RUN - 1u) / STRIP_RUN; kept_tris += clnt[k]; }
+            keep_out[k] = (uint8_t)(!keep ? CL_DROPPED : ck || !clc ? CL_CROSSES : CL_INSIDE);
+            if (keep) { chunks += cluster_runs(clnv[k]); kept_tris += clnt[k]; }
         }
         g_last_cross = cross;
-        g_ee_ok = g_ctri && cross >= 0 && !ee_over;
         g_cl_seen += ncl;
         if (chunks == 0) g_cl_culled += ncl;
         if (chunks == 0) return 1;
     }
-    if (g_nblk + BLK_QW > BLK_QW * MAX_BATCHES_PER_CHAIN || g_ntags + 3u + 5u * chunks + 2u > TAG_CAP)
+    if (g_nblk + BLK_QW > BLK_QW * MAX_BATCHES_PER_CHAIN || g_ntags + 4u + TAGS_PER_RUN * chunks + 1u > TAG_CAP)
         return 0;
     QW *blk = &g_blk_w[g_nblk];   /* written in address order, never read */
 
@@ -699,9 +865,13 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
      * the chain restarts with have_state = 0. Only 900..904 (the batch's own axes, origin and UV scale) are sent for every batch.
      * Block layout: 0..4 batch constants; 5..11 GS state; 12..16 run constants (the last two only when sent). */
     const uint64_t prim = g_strips ? (m->prim & ~(uint64_t)7u) | 4u : m->prim;   /* 4 = triangle strip */
-    const uint64_t state[6] = { m->tex0, m->tex1, m->clamp, m->test, m->alpha, m->miptbp1 };
+    /* The same material setup as the batch before: nothing to compare. */
+    const int known = m->same && m->same == g_last_same && g_skip_same && g_have_state;
+    g_last_same = m->same;
+    uint64_t state[6];
     RunKey key;
-    {
+    if (!known) {
+        state[0] = m->tex0; state[1] = m->tex1; state[2] = m->clamp; state[3] = m->test; state[4] = m->alpha; state[5] = m->miptbp1;
         union { float f[2]; uint64_t u; } a, b2, c;
         a.f[0] = m->fade_a; a.f[1] = m->fade_b;
         b2.f[0] = v->cx; b2.f[1] = v->cy;
@@ -710,15 +880,17 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
     }
     /* near_z is part of the key through the guard/fade constants; it changes with the view only, which also changes cx..guard_px
      * for the props' per-instance views, so it is folded in below. */
-    uint32_t nz;
-    memcpy(&nz, &v->near_z, 4);
-    key.w[1] |= (uint64_t)nz << 32;
+    if (!known) key.w[1] |= (uint64_t)fbits(v->near_z) << 32;
     DmaTag *tw = g_tags_w + g_ntags;
-    const int state_same = g_skip_same && g_have_state && ((state[0] ^ g_last_state[0]) | (state[1] ^ g_last_state[1]) | (state[2] ^ g_last_state[2]) |
-                                                          (state[3] ^ g_last_state[3]) | (state[4] ^ g_last_state[4]) | (state[5] ^ g_last_state[5])) == 0;
-    const int run_same = state_same && ((key.w[0] ^ g_last_key.w[0]) | (key.w[1] ^ g_last_key.w[1]) | (key.w[2] ^ g_last_key.w[2]) |
-                                        (key.w[3] ^ g_last_key.w[3]) | (key.w[4] ^ g_last_key.w[4])) == 0;
+    const int state_same = known || (g_skip_same && g_have_state && ((state[0] ^ g_last_state[0]) | (state[1] ^ g_last_state[1]) | (state[2] ^ g_last_state[2]) |
+                                                          (state[3] ^ g_last_state[3]) | (state[4] ^ g_last_state[4]) | (state[5] ^ g_last_state[5])) == 0);
+    const int run_same = known || (state_same && ((key.w[0] ^ g_last_key.w[0]) | (key.w[1] ^ g_last_key.w[1]) | (key.w[2] ^ g_last_key.w[2]) |
+                                        (key.w[3] ^ g_last_key.w[3]) | (key.w[4] ^ g_last_key.w[4])) == 0);
     g_nblk += run_same ? 5u : BLK_QW;
+#ifdef COD4PS2_DEV
+    g_states += !state_same;
+    g_payload += 5u + (run_same ? 0u : 5u) + (state_same ? 0u : 7u);
+#endif
 
     const float S = v->world_scale;
     float ext[3];
@@ -777,29 +949,54 @@ int vu1w_add_batch(const Vu1View *v, const Rms *r, uint32_t bi, const Vu1Mat *m)
 
     const size_t at = (size_t)g_first[bi] * (g_strips ? 1u : 3u);
     const uint8_t *pp0 = g_pos + at * 8, *pu0 = g_uv + at * 4, *pc0 = g_col + at * 4;
-    uint32_t cl_at = 0;
-    for (unsigned k = 0; k < (ncl ? ncl : 1u); k++) {
-        const uint32_t from = ncl ? cl_at : 0u, count = ncl ? clnv[k] : ntri;
-        cl_at += ncl ? clnv[k] : 0u;
-        if (ncl && !g_keep[k]) { g_cl_culled++; continue; }
-        const uint8_t *pp = pp0 + (size_t)from * 8, *pu = pu0 + (size_t)from * 4, *pc = pc0 + (size_t)from * 4;
-        for (uint32_t done = 0; done < count; done += per_run) {
-            const uint32_t t = count - done < per_run ? count - done : per_run;   /* multiple of 4 */
-            const uint32_t nv = g_strips ? t : 3u * t;
-            TAG(DMATAG(0, DMA_ID_CNT, 0), VIF_STCYCL(1, 1), 0x04000000u | t);                         /* ITOP t */
-            TAG(DMATAG(nv / 2, DMA_ID_REF, pp), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_16, nv, 0, 1, 1));
-            TAG(DMATAG(nv / 4, DMA_ID_REF, pu), VIF_NOP, VIF_UNPACK(VIF_FMT_V2_16, nv, 72, 1, 0));
-            TAG(DMATAG(nv / 4, DMA_ID_REF, pc), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_8, nv, 144, 1, 1));
-            TAG(DMATAG(0, DMA_ID_CNT, 0), VIF_MSCAL(0), VIF_NOP);
-            pp += nv * 8; pu += nv * 4; pc += nv * 4;
-            g_pend_chunks++;
+    uint32_t cl_at = 0, run_from = 0, run_count = 0;   /* vertices waiting to be sent, contiguous in the streams */
+    const unsigned n_parts = ncl ? ncl : 1u;
+    for (unsigned k = 0; k <= n_parts; k++) {
+        uint32_t from = 0, count = 0;
+        if (k < n_parts) {
+            from = ncl ? cl_at : 0u; count = ncl ? clnv[k] : ntri;
+            cl_at += ncl ? clnv[k] : 0u;
+            if (ncl && !g_keep[k]) { g_cl_culled++; continue; }
+            /* Neighbouring clusters that fit one run together share it. Each strip starts with its own two skipped corners and
+             * the winding is stored per vertex, so the triangles drawn and their order are the same; the counts are multiples
+             * of four, as VIF unpacking needs. */
+            if (g_strips && run_count && run_from + run_count == from && run_count + count <= STRIP_RUN) { run_count += count; continue; }
         }
+        if (run_count) {
+            const uint8_t *pp = pp0 + (size_t)run_from * 8, *pu = pu0 + (size_t)run_from * 4, *pc = pc0 + (size_t)run_from * 4;
+            for (uint32_t done = 0; done < run_count; done += per_run) {
+                const uint32_t t = run_count - done < per_run ? run_count - done : per_run;   /* multiple of 4 */
+                const uint32_t nv = g_strips ? t : 3u * t;
+                /* Every batch's 900..904 UNPACK sets CYCLE to 1:1. No command in this
+                 * loop changes it. TTE delivers both words before the position payload.
+                 * ITOP counts vertices for strips and triangles for lists. */
+#ifndef COD4PS2_COMPACT_TAGS
+                vif_pack_run((volatile uint64_t *)tw, t, nv, (uint32_t)(uintptr_t)pp,
+                             (uint32_t)(uintptr_t)pu, (uint32_t)(uintptr_t)pc);
+                tw += 5;
+#else
+                const uint32_t first = VIF_ITOP(t);
+                TAG(DMATAG(nv / 2, DMA_ID_REF, pp), first, VIF_UNPACK(VIF_FMT_V4_16, nv, 0, 1, 1));
+                TAG(DMATAG(nv / 4, DMA_ID_REF, pu), VIF_NOP, VIF_UNPACK(VIF_FMT_V2_16, nv, 72, 1, 0));
+                TAG(DMATAG(nv / 4, DMA_ID_REF, pc), VIF_NOP, VIF_UNPACK(VIF_FMT_V4_8, nv, 144, 1, 1));
+                TAG(DMATAG(0, DMA_ID_CNT, 0), VIF_MSCAL(0), VIF_NOP);
+#endif
+                pp += nv * 8; pu += nv * 4; pc += nv * 4;
+#ifdef COD4PS2_DEV
+                g_vertices += nv;
+#endif
+                g_pend_chunks++;
+            }
+        }
+        run_from = from; run_count = count;
     }
     g_ntags = (unsigned)(tw - g_tags_w);
     g_pend_tris += g_strips ? kept_tris : ntri;
     g_pend_batches++;
     return 1;
 }
+
+unsigned vu1w_pending_tags(void) { return g_pend_batches ? g_ntags - g_start : 0u; }
 
 unsigned vu1w_submit(void)
 {
@@ -809,6 +1006,17 @@ unsigned vu1w_submit(void)
     }
     push(DMATAG(0, DMA_ID_END, 0), VIF_FLUSHE, VIF_NOP);
     vu1_kick(g_tags + g_start);
+#ifdef COD4PS2_DEV
+    if (!vu1_fault()) {
+        g_traffic.chains++;
+        g_traffic.tags += g_ntags - g_start;
+        g_traffic.states += g_states;
+        g_traffic.vertices += g_vertices;
+        g_traffic.payload += g_payload + g_vertices;   /* 8 + 4 + 4 bytes per padded vertex */
+        if (g_ntags > g_traffic.peak_tags) g_traffic.peak_tags = g_ntags;
+        if (g_nblk > g_traffic.peak_blocks) g_traffic.peak_blocks = g_nblk;
+    }
+#endif
     g_stat_tris += g_pend_tris;
     g_stat_chunks += g_pend_chunks;
     g_stat_batches += g_pend_batches;

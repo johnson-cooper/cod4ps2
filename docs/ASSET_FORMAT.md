@@ -1,10 +1,6 @@
 # Asset format
 
-Status: **C4PK container v1 and the collision ("CLP") sections are implemented and validated.** Render geometry, textures,
-models, animation, audio and UI formats are not defined yet.
-
-Writer/reader/validator: `tools/asset_converter/src/{pak,clp}.rs`. The PS2 loader (C) is not written yet; it must apply the same
-checks.
+The current map readers validate C4PK v1, CLP info v1, RMS v6 and optional visibility v1. See the Rust converter and the C readers in `src/filesystem/pak.c`, `src/collision/clp.c` and `src/renderer/rms.c`. The [2026-12-13 sort and DMA experiments](HARDWARE_BENCHMARKS.md) change only transient runtime data. Existing 0.0.13 packs work without reconversion. Earlier measurements below describe their dated exporter versions.
 
 ## C4PK container (v1)
 
@@ -83,7 +79,7 @@ Colour source: the first semantic-2 (colour map) texture of the material; second
 Rules the validators enforce: batches contiguous in the vertex and index arrays; every index < the batch's n_verts; finite bounds; positive finite uv_scale; texture flag and size agree, sizes are powers of two <= 256, `tex_off` 64-aligned and inside `texdata`; sizes of all arrays equal stride x count.
 Position quantisation error in mp_shipment: at most 0.078 units. UV quantisation error: at most 0.95 texel of a 128-texel texture (large tiled UV ranges; batches with small ranges are far better).
 
-Batching: material x spatial cell of 128 world units (CELL; 320 was tried and restored to 128 on 2026-12-06 at the user's request) x sequence number; 480 batches for the culled playable-area mp_shipment pack (24 557 vertices, 16 752 triangles).
+Batching: material x spatial cell x sequence number. The cell is 384 world units for solid surfaces (`SOLID_CELL`) and 128 for cut-outs, blended surfaces and decals (`LAYER_CELL`); a batch takes no further surface past 10 000 vertices. Batches are what the PS2 pays for, and it still culls inside one, cluster by cluster. Layers stay small because the PS2 sets their draw distance from their triangle count in view. Until 2026-12-13 every surface used 128; packs made that way still load (the format is unchanged) but run slower, so convert the maps again. `COD4PS2_CELL` and `COD4PS2_LAYER_CELL` override the sizes for experiments. PCSX2 only, not hardware: against 128 everywhere, CPU work fell by 0.6 to 3.4 ms in ten of twelve views of eight maps; one Countdown view rose by 0.5 ms (more EE clipping), and a Backlot view rose by 0.9 ms because the surface limit no longer drops 19 554 of its triangles.
 
 Filtering (all counted by the converter): sky surfaces dropped (10 triangles), zero-area triangles (area < 0.25 units^2) dropped, exact duplicate triangles dropped, vertices welded when position, UV and tint are identical. **Not done: mesh decimation.**
 

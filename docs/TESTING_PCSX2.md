@@ -1,5 +1,9 @@
 # Testing against cod4e-server in PCSX2
 
+## 2026-12-13 automated sweep
+
+Use [the isolated map runner](HARDWARE_BENCHMARKS.md#local-sweep) for matched timings and [the strict RGB gate](PC_VISUAL_PARITY.md). The runner checks for an existing emulator, starts one process per map and closes only its own process.
+
 Everything here is PCSX2 only. No hardware result exists.
 
 ## 1. Build and stage the data
@@ -163,3 +167,18 @@ Maps need converting again after the props change: run `render` for each map, th
 ## Frame captures
 
 In a development build (`-DCOD4PS2_DEV`, see HARDWARE_TESTING.md) with `build/bin/cod4ps2/view.txt` present (one line: `x y z yaw pitch`, map units and degrees), the client holds the camera there, writes `cod4ps2/shot00.tga` from its own framebuffer and hides the debug overlay. Use one boot per pose: the frame loop does not survive the readback. Delete `view.txt` afterwards. Captures belong in `build/shots`.
+
+## Combat load in the bench (`stress.txt`)
+
+The fixed-pose bench draws no players, weapon, effects or HUD. In a `-DCOD4PS2_DEV` build, `cod4ps2/stress.txt` next to `view.txt` and `bench.txt` adds them (offline, no server; not in a release build). One line:
+
+```
+players firing smokes blasts weapon      e.g.  17 6 3 4 4
+```
+
+- `players` (0-64) stand 180-1540 units ahead of the first camera pose, on the floor there, two teams, mixed stances, two thirds of them walking to and fro. The first `firing` of them flash and are heard.
+- `smokes` and `blasts` (0-8 each) are effects ahead of the camera.
+- `weapon` is a weapon number (4 is the AK-47; 0 none): held, firing every third frame. The HUD and a full kill feed are drawn whenever the file is there.
+- Positions follow the frame number, so two runs give the same counts, and two runs of one ELF the same screenshot. Other players' muzzle flashes are seeded from the cycle counter, so screenshots of two builds can differ in them. Modes `fixed`, `adaptive` and `turn`; `replay` ignores the file.
+
+The timers are in `bench.out`: `trace` (hidden-player lines; `in_wait` is the part run while waiting for VU1), `players` (body drawing, of which `body_xform`), `fx`, `gun`, `hud`, plus a `stress=` line with `lines` (lines traced a frame), `checked` (players answered a frame) and `player_tris` (body triangles tested). `scripts/bench_maps.ps1` leaves `stress.txt` where it is: delete it to go back to the plain bench. It is not a match: nothing is received or predicted, some players stand in places no player would, and GS fill is not modelled by PCSX2.

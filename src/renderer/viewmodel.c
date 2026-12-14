@@ -7,13 +7,20 @@
 #include <string.h>
 
 #include <gsInline.h>
+#include <kernel.h>
 
 #include "core/common.h"
 #include "filesystem/fs.h"
 #include "filesystem/loader.h"
 #include "platform/gfx.h"
 #include "debug/perf.h"
+#include "renderer/gs_stq.h"
+#include "renderer/vu0_vertex.h"
 #include "renderer/vu1.h"
+
+#ifndef VM_VU0
+#define VM_VU0 1   /* 0: the vertices on the FPU instead (to compare images; the VU rounds differently in the last bits) */
+#endif
 
 #define VM_SCOPE 0x100u          /* on the first material: aiming looks through a full-screen scope */
 #define VM_FILE_MAX KIB(568)
@@ -23,13 +30,13 @@
 #define VM_MAX_MATS 10u
 #define VM_VRAM KIB(192)
 #define VM_NEAR 2.0f            /* inches from the eye */
-#define VM_STQ 600u             /* vertices per gsKit list call (a multiple of 3) */
 #define VM_LIST_CAP (3u * 4200u) /* visible triangle corners kept from one frame to the next */
+#define VM_PACKET_BYTES (VM_LIST_CAP * 24u + VM_MAX_MATS * 32u)   /* one ready packet: each material a GIF tag, its vertices and padding */
 
 typedef struct { int16_t hip[3], ads[3]; float u, v; uint8_t light, pad[3]; } VmVert;
 typedef struct { uint16_t tex_w, tex_h, first_tri, tri_count; uint32_t tex_off, blend; } VmMat;   /* blend: low byte 0 opaque, 1 alpha, 2 additive (listed last); VM_SCOPE */
 typedef struct { float x, y, z, u, v, l; } VmPoint;   /* camera space: x right, y up, z forward */
-typedef struct { float sx, sy; uint32_t out; GSPRIMSTQPOINT g; } VmScreen;   /* a vertex projected once per frame */
+typedef struct { float sx, sy; uint32_t out, pad; uint64_t rgbaq, st, xyz2, pad2; } __attribute__((aligned(16))) VmScreen;   /* a vertex projected once per rebuild */
 enum { OUT_NEAR = 1, OUT_LEFT = 2, OUT_RIGHT = 4, OUT_ABOVE = 8, OUT_BELOW = 16, OUT_WILD = 32 };
 
 static uint8_t *g_file;
@@ -38,13 +45,17 @@ static LoadJob g_job;                          /* the mesh, then its camouflage 
 static unsigned g_stage, g_read_weapon, g_read_camo;   /* 0 nothing being read, 1 the mesh, 2 the patch */
 static long g_plain;                           /* the mesh's length, while its patch is read */
 static int g_wanted;                           /* the asked-for weapon is not in g_file yet */
-static VmPoint *g_pts;
+static float (*g_cam)[4];                       /* each vertex in camera space, for the near-plane clip */
 static VmScreen *g_scr;
-static GSPRIMSTQPOINT *g_list;
+/* The ready packets, written through the uncached alias and sent from where they are by a DMA REF tag in the gsKit queue: a weapon at
+ * rest costs a few registers a frame. Two, used in turn: the queue of the last frame may still be reading the one built then. */
+static uint8_t *g_packet[2];
+static unsigned g_cur;                          /* the packet last built */
 static uint32_t g_vram;
 static GSTEXTURE g_tex[VM_MAX_MATS];
 static unsigned g_weapon, g_camo, g_nv, g_nt, g_nm;
-static unsigned g_end[VM_MAX_MATS];            /* end of each material's corners in g_list */
+static unsigned g_at[VM_MAX_MATS], g_qwc[VM_MAX_MATS];   /* each material's part of the packet, in quadwords */
+static unsigned g_corners;
 static float g_key[7];                         /* fov, aim, kick, lower, reload, sprint, swing the cached list was built for */
 static const int16_t *g_sprint;                /* sprint motions: samples x groups x 12, or NULL */
 static unsigned g_groups, g_sn[3], g_sms[3];   /* its parts; samples and milliseconds of in, loop and out */
@@ -61,11 +72,17 @@ static const VmMat *g_m;
 int viewmodel_init(GSGLOBAL *gs, Arena *perm)
 {
     g_file = (uint8_t *)arena_alloc(perm, VM_FILE_MAX + 64, 64);
-    g_pts = (VmPoint *)arena_alloc(perm, sizeof(VmPoint) * VM_MAX_VERTS, 16);
-    g_list = (GSPRIMSTQPOINT *)arena_alloc(perm, sizeof(GSPRIMSTQPOINT) * VM_LIST_CAP, 16);
+    g_cam = (float (*)[4])arena_alloc(perm, sizeof *g_cam * VM_MAX_VERTS, 16);
+    for (int i = 0; i < 2; i++) {
+        g_packet[i] = (uint8_t *)arena_alloc(perm, VM_PACKET_BYTES, 64);
+        if (g_packet[i]) {   /* nothing of it may stay in the data cache: from here on it is only used through the uncached alias */
+            SyncDCache(g_packet[i], g_packet[i] + VM_PACKET_BYTES - 1);
+            g_packet[i] = (uint8_t *)((uint32_t)g_packet[i] | 0x30000000u);
+        }
+    }
     g_vram = gsKit_vram_alloc(gs, VM_VRAM, GSKIT_ALLOC_USERBUFFER);
     g_scr = (VmScreen *)arena_alloc(perm, sizeof(VmScreen) * VM_MAX_VERTS, 16);
-    return g_file && g_pts && g_scr && g_list && g_vram != GSKIT_ALLOC_ERROR;
+    return g_file && g_cam && g_scr && g_packet[0] && g_packet[1] && g_vram != GSKIT_ALLOC_ERROR;
 }
 
 /* Checks every count, offset and index of the file before anything is drawn from it. */
@@ -261,6 +278,17 @@ static VmPoint lerp_point(const VmPoint *a, const VmPoint *b, float t)
     return p;
 }
 
+static inline uint32_t outcode(int x16, int y16)
+{
+    uint32_t out = 0;
+    if (x16 < 0) out |= OUT_LEFT;
+    if (x16 > SCREEN_W * 16) out |= OUT_RIGHT;
+    if (y16 < 0) out |= OUT_ABOVE;
+    if (y16 > SCREEN_H * 16) out |= OUT_BELOW;
+    if (x16 > 1700 * 16 || x16 < -1700 * 16 || y16 > 1700 * 16 || y16 < -1700 * 16) out |= OUT_WILD;   /* the GS coordinates would wrap */
+    return out;
+}
+
 /* camera-space point (z >= VM_NEAR) -> screen position, outcode and GS vertex */
 static inline void project(GSGLOBAL *gs, const VmPoint *p, float fx, float fy, VmScreen *o)
 {
@@ -277,22 +305,25 @@ static inline void project(GSGLOBAL *gs, const VmPoint *p, float fx, float fy, V
     o->sy = sy;
     o->out = out;
     if (out & OUT_WILD) return;
-    o->g.rgbaq = color_to_RGBAQ(l, l, l, 0x80, q);
-    o->g.stq = vertex_to_STQ(p->u * q, p->v * q);
-    o->g.xyz2 = vertex_to_XYZ2(gs, sx, sy, 64 + (int)(60000.0f * VM_NEAR * q));   /* larger is nearer */
+    const gs_rgbaq c = color_to_RGBAQ(l, l, l, 0x80, q);
+    const gs_stq st = vertex_to_STQ(p->u * q, p->v * q);
+    const gs_xyz2 xyz = vertex_to_XYZ2(gs, sx, sy, 64 + (int)(60000.0f * VM_NEAR * q));   /* larger is nearer */
+    memcpy(&o->rgbaq, &c, 8);   /* the register data is the first doubleword of each */
+    memcpy(&o->st, &st, 8);
+    memcpy(&o->xyz2, &xyz, 8);
 }
 
-/* Appends the triangle unless it is off screen or faces away. Returns the new vertex count. */
-static inline unsigned emit(const VmScreen *a, const VmScreen *b, const VmScreen *c, unsigned n)
+/* Appends the triangle unless it is off screen or faces away. Returns the new end of the packet. */
+static inline GsU64 *emit(const VmScreen *a, const VmScreen *b, const VmScreen *c, GsU64 *d, const GsU64 *end)
 {
-    if ((a->out & b->out & c->out) || ((a->out | b->out | c->out) & OUT_WILD)) return n;
+    if ((a->out & b->out & c->out) || ((a->out | b->out | c->out) & OUT_WILD)) return d;
     /* back faces: the model's triangles run clockwise on screen when seen from the front */
-    if ((b->sx - a->sx) * (c->sy - a->sy) - (b->sy - a->sy) * (c->sx - a->sx) <= 0.0f) return n;
-    if (n + 3u > VM_LIST_CAP) return n;
-    g_list[n] = a->g;
-    g_list[n + 1] = b->g;
-    g_list[n + 2] = c->g;
-    return n + 3;
+    if ((b->sx - a->sx) * (c->sy - a->sy) - (b->sy - a->sy) * (c->sx - a->sx) <= 0.0f) return d;
+    if (d == end) return d;
+    d[0] = a->rgbaq; d[1] = a->st; d[2] = a->xyz2;
+    d[3] = b->rgbaq; d[4] = b->st; d[5] = b->xyz2;
+    d[6] = c->rgbaq; d[7] = c->st; d[8] = c->xyz2;
+    return d + 9;
 }
 
 static int scoped(float aim)
@@ -374,7 +405,30 @@ static void sprint_motions(float at, float out[VM_MAX_GROUPS][12])
             out[g][k] = ((float)a[k] + (float)(b[k] - a[k]) * t) * (k < 9 ? 1.0f / 16384.0f : 1.0f / 256.0f);
 }
 
-/* Transforms the mesh and collects the visible triangles of every material into g_list. */
+#if VM_VU0
+/* The matrix vu0_vertex wants (three columns and the translation) for one rigid part, from its sprint motion (NULL: none) and the
+ * frame's recoil, dip and knife swing: what the scalar loop below does one vertex at a time. */
+static void vm_matrix(float out[16], const float *m, float rise_drop, float back, float s, float rc, float rs)
+{
+    static const float still[12] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f };
+    if (!m) m = still;
+    for (int j = 0; j < 4; j++) {
+        const float k = j < 3 ? 1.0f / 256.0f : 1.0f;   /* the file's positions are 1/256 inch */
+        const float wx = (j < 3 ? m[j] : m[9]) * k, wy = (j < 3 ? m[3 + j] : m[10]) * k, wz = (j < 3 ? m[6 + j] : m[11]) * k;
+        float x = -wy, y = wz, z = wx;   /* the file's y points left */
+        if (j == 3) { y += rise_drop; z -= back; }
+        if (s > 0.0f) {   /* roll about a point below the eye */
+            const float px = x, py = j == 3 ? y + 8.0f : y;
+            x = rc * px - rs * py;
+            y = rs * px + rc * py;
+            if (j == 3) { x -= 5.0f * s; y -= 8.0f; z += 3.0f * s; }
+        }
+        out[4 * j] = x; out[4 * j + 1] = y; out[4 * j + 2] = z; out[4 * j + 3] = 0.0f;
+    }
+}
+#endif
+
+/* Transforms the mesh and writes the visible triangles of every material into the other ready packet. */
 static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float lower, float reload, float sprint, float swing)
 {
     /* a knife swing: the weapon is thrown across to the left and tipped over, then comes back (no animation of its own) */
@@ -385,7 +439,6 @@ static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float low
     if (running) sprint_motions(sprint, motion);
     const float th = tanf(fov * 0.5f * 3.14159265f / 180.0f);
     const float fx = (SCREEN_W * 0.5f) / th, fy = (SCREEN_H * 0.5f) / (th * 0.75f);
-    const float k = 1.0f / 256.0f;
     /* recoil pushes the weapon back and up, less when aimed; lowering drops it out of the view */
     const float back = kick * (1.6f - 1.0f * aim), rise = kick * (0.5f - 0.35f * aim), drop = lower * 9.0f;
     const int16_t *f0 = NULL, *f1 = NULL;   /* the two reload samples around 'reload' */
@@ -398,6 +451,50 @@ static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float low
         f0 = g_frames + 3u * g_nv * i0;
         f1 = f0 + 3u * g_nv;
     }
+#if VM_VU0
+    static float kc[36] __attribute__((aligned(16)));
+    static float part[VM_MAX_GROUPS][16] __attribute__((aligned(16)));
+    static Vu0Out o_vu;
+    kc[0] = SCREEN_W * 0.5f; kc[1] = SCREEN_H * 0.5f; kc[2] = 64.0f;          /* screen centre and depth offset */
+    kc[4] = fx; kc[5] = -fy;                                                  /* focal lengths (y is down on the screen) */
+    kc[10] = 60000.0f * VM_NEAR;                                              /* depth scale, times 1/z: larger is nearer */
+    vm_matrix(&kc[12], NULL, rise - drop, back, s, rc, rs);
+    kc[28] = f0 ? ft : running ? 0.0f : aim;                                  /* blend factor in x */
+    vu0_load_consts(kc);
+    if (running) for (unsigned g = 0; g < g_groups; g++) vm_matrix(part[g], motion[g], rise - drop, back, s, rc, rs);
+    const float near_z = VM_NEAR;
+    int32_t near_bits;
+    memcpy(&near_bits, &near_z, sizeof near_bits);   /* positive floats order like their bits, negative ones come out below */
+    unsigned loaded = VM_MAX_GROUPS;
+    for (unsigned i = 0; i < g_nv; i++) {
+        const VmVert *v = &g_v[i];
+        const int16_t *a = v->hip, *b = v->hip;
+        if (f0) { a = f0 + 3u * i; b = f1 + 3u * i; }
+        else if (running) {
+            if (v->pad[0] != loaded) { loaded = v->pad[0]; vu0_load_matrix(part[loaded]); }
+        } else b = v->ads;
+        uint32_t u, t;
+        memcpy(&u, &v->u, sizeof u);
+        memcpy(&t, &v->v, sizeof t);
+        vu0_vertex_view((uint32_t)(int32_t)a[0] | ((uint64_t)(uint32_t)(int32_t)a[1] << 32), (uint32_t)(int32_t)a[2],
+                        (uint32_t)(int32_t)b[0] | ((uint64_t)(uint32_t)(int32_t)b[1] << 32), (uint32_t)(int32_t)b[2],
+                        u | ((uint64_t)t << 32), &o_vu, g_cam[i]);
+        VmScreen *o = &g_scr[i];
+        if (o_vu.i[7] < near_bits) { o->out = OUT_NEAR; continue; }
+        const int xi = o_vu.i[4], yi = o_vu.i[5];   /* x and y times 16, cut toward zero */
+        o->sx = o_vu.f[0]; o->sy = o_vu.f[1]; o->out = outcode(xi, yi);
+        if (o->out & OUT_WILD) continue;
+        int ix = xi + gs->OffsetX, iy = yi + gs->OffsetY;
+        if (ix < 0) ix = 0;
+        if (ix >= 4096 * 16) ix = 4096 * 16 - 1;
+        if (iy < 0) iy = 0;
+        if (iy >= 4096 * 16) iy = 4096 * 16 - 1;
+        o->rgbaq = (uint64_t)(v->light * 0x010101u | 0x80000000u) | ((uint64_t)o_vu.i[10] << 32);   /* colour, and q */
+        o->st = o_vu.q[4];
+        o->xyz2 = (uint64_t)(uint32_t)ix | ((uint64_t)(uint32_t)iy << 16) | ((uint64_t)(uint32_t)o_vu.i[6] << 32);
+    }
+#else
+    const float k = 1.0f / 256.0f;
     for (unsigned i = 0; i < g_nv; i++) {
         const VmVert *v = &g_v[i];
         float wx, wy, wz;
@@ -417,7 +514,7 @@ static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float low
             wy = ((float)v->hip[1] + (float)(v->ads[1] - v->hip[1]) * aim) * k;
             wz = ((float)v->hip[2] + (float)(v->ads[2] - v->hip[2]) * aim) * k;
         }
-        VmPoint *p = &g_pts[i];
+        VmPoint point, *p = &point;
         p->x = -wy;                    /* the file's y points left */
         p->y = wz + rise - drop;
         p->z = wx - back;
@@ -431,20 +528,32 @@ static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float low
         p->l = (float)v->light;
         if (p->z >= VM_NEAR) project(gs, p, fx, fy, &g_scr[i]);
         else g_scr[i].out = OUT_NEAR;
+        g_cam[i][0] = p->x; g_cam[i][1] = p->y; g_cam[i][2] = p->z;
     }
+#endif
 
-    unsigned n = 0;
+    g_cur ^= 1u;
+    uint8_t *const packet = g_packet[g_cur];
+    unsigned at = 0, corners = 0;
     for (unsigned m = 0; m < g_nm; m++) {
         const uint16_t *id = g_idx + 3u * g_m[m].first_tri;
+        GsU64 *const tag = (GsU64 *)(packet + 16u * at), *d = tag + 2;
+        const GsU64 *const end = d + 3u * (VM_LIST_CAP - corners);
         for (unsigned t = 0; t < g_m[m].tri_count; t++, id += 3) {
             const VmScreen *a = &g_scr[id[0]], *b = &g_scr[id[1]], *c = &g_scr[id[2]];
             if (!((a->out | b->out | c->out) & OUT_NEAR)) {
-                n = emit(a, b, c, n);
+                d = emit(a, b, c, d, end);
             } else {   /* crosses the near plane: clip it */
+                VmPoint pt[3];
+                for (int e = 0; e < 3; e++) {
+                    const float *p = g_cam[id[e]];
+                    const VmVert *v = &g_v[id[e]];
+                    pt[e] = (VmPoint){ p[0], p[1], p[2], v->u, v->v, (float)v->light };
+                }
                 VmScreen s[4];
                 int np = 0;
                 for (int e = 0; e < 3; e++) {
-                    const VmPoint *p0 = &g_pts[id[e]], *p1 = &g_pts[id[(e + 1) % 3]];
+                    const VmPoint *p0 = &pt[e], *p1 = &pt[(e + 1) % 3];
                     const int i0 = p0->z >= VM_NEAR, i1 = p1->z >= VM_NEAR;
                     if (i0) s[np++] = g_scr[id[e]];
                     if (i0 != i1) {
@@ -452,11 +561,26 @@ static void build_list(GSGLOBAL *gs, float fov, float aim, float kick, float low
                         project(gs, &cut, fx, fy, &s[np++]);
                     }
                 }
-                for (int f = 1; f + 1 < np; f++) n = emit(&s[0], &s[f], &s[f + 1], n);
+                for (int f = 1; f + 1 < np; f++) d = emit(&s[0], &s[f], &s[f + 1], d, end);
             }
         }
-        g_end[m] = n;
+        const unsigned n = (unsigned)(d - (tag + 2)) / 9u;
+        if (n) gs_stq_tag(tag, n);
+        g_at[m] = at;
+        g_qwc[m] = n ? 1u + GS_STQ_QWC(n) : 0u;
+        at += g_qwc[m];
+        corners += 3u * n;
     }
+    g_corners = corners;
+    __asm__ volatile("sync.l" ::: "memory");   /* out of the write buffer before the DMA reads it */
+}
+
+/* Puts "transfer these quadwords from where they are" into the gsKit queue, in order with what is queued around it. */
+static void queue_ref(GSGLOBAL *gs, const void *data, unsigned qwc)
+{
+    uint64_t *tag = (uint64_t *)gsKit_heap_alloc_dma(gs, 1, 16);
+    tag[0] = DMATAG(qwc, DMA_ID_REF, data);
+    tag[1] = 0;
 }
 
 unsigned viewmodel_draw(GSGLOBAL *gs, float fov, float aim, float kick, float lower, float reload, float sprint, float swing)
@@ -477,9 +601,9 @@ unsigned viewmodel_draw(GSGLOBAL *gs, float fov, float aim, float kick, float lo
     gsKit_set_clamp(gs, GS_CMODE_REPEAT);
     const GSTEST saved_test = *gs->Test;
     const int saved_alpha = gs->PrimAlphaEnable;
-    unsigned first = 0, blending = 0;
+    unsigned blending = 0;
     for (unsigned m = 0; m < g_nm; m++) {
-        GSTEXTURE *tex = &g_tex[m];
+        const GSTEXTURE *tex = &g_tex[m];
         const uint32_t blend = g_m[m].blend & 0xffu;
         if (blend) {   /* lens glass and reticles: blended, and leaving depth alone so one never hides another */
             if (!blending) {
@@ -492,12 +616,10 @@ unsigned viewmodel_draw(GSGLOBAL *gs, float fov, float aim, float kick, float lo
             }
             gsKit_set_primalpha(gs, blend == 2u ? GS_SETREG_ALPHA(0, 2, 0, 1, 0) : GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
         }
-        if (tex->Vram)
-            for (unsigned at = first; at < g_end[m]; at += VM_STQ) {
-                const unsigned c = g_end[m] - at < VM_STQ ? g_end[m] - at : VM_STQ;
-                gsKit_prim_list_triangle_goraud_texture_stq_3d(gs, tex, (int)c, g_list + at);
-            }
-        first = g_end[m];
+        if (tex->Vram && g_qwc[m]) {
+            gs_stq_head(gs, tex);
+            queue_ref(gs, g_packet[g_cur] + 16u * g_at[m], g_qwc[m]);
+        }
     }
     if (blending) {
         *gs->Test = saved_test;
@@ -505,6 +627,6 @@ unsigned viewmodel_draw(GSGLOBAL *gs, float fov, float aim, float kick, float lo
         gs->PrimAlphaEnable = saved_alpha;
         gsKit_set_primalpha(gs, GS_SETREG_ALPHA(0, 1, 0, 1, 0), 0);
     }
-    gsKit_set_clamp(gs, GS_CMODE_CLAMP);
-    return first / 3u;
+    gsKit_set_clamp(gs, GS_CMODE_CLAMP);   /* also: the queue never ends on a REF tag, which gsKit would take for empty */
+    return g_corners / 3u;
 }
